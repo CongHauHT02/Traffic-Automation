@@ -1,0 +1,30 @@
+# Python & Virtual Environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime outputs, logs, temp & local SQLite history
+temp/*
+!temp/.gitkeep
+logs/*
+!logs/.gitkeep
+data/*
+!data/.gitkeep
+output/*
+!output/.gitkeep
+
+# Heavy local media assets (drop manually per machine)
+backgrounds/*.mp4
+backgrounds/meo_vat/*.mp4
+backgrounds/tin_hot/*.mp4
+music/*.mp3
+music/*.wav
+music/*.m4a
+music/*.aac
+music/*.ogg
+
+# OS junk
+.DS_Store
+Thumbs.db

@@ -1,0 +1,80 @@
+# Danh sách từ khóa nhạy cảm / rủi ro chính sách (mỗi dòng 1 từ hoặc cụm từ, không phân biệt hoa/thường)
+# Các dòng bắt đầu bằng # sẽ được bỏ qua.
+
+# Tai nạn, tử vong, tự hại
+tử vong
+thiệt mạng
+chết người
+thi thể
+tự tử
+tự vẫn
+nạn nhân
+tai nạn thảm khốc
+
+# Bạo lực, án mạng, tội phạm nghiêm trọng
+án mạng
+giết người
+sát hại
+hiếp dâm
+xâm hại
+chém nhau
+nổ súng
+ma túy
+cần sa
+bắt giữ
+khởi tố
+bắt tạm giam
+
+# Cờ bạc, tín dụng đen, nội dung 18+
+cá độ
+cờ bạc
+tài xỉu
+lô đề
+xóc đĩa
+đánh bạc
+nhà cái
+vay nặng lãi
+tín dụng đen
+kích dục
+khiêu dâm
+18+
+
+# Chủ đề nhạy cảm / bạo loạn
+khủng bố
+chiến tranh
+bạo loạn
+biểu tình
+
+# Từ khóa nhiễu Google Trends (xổ số, thể thao/tỷ số ngắn hạn)
+xổ số
+xsmb
+xsmn
+vietlott
+soi kèo
+tỷ số
+lịch thi đấu
+trực tiếp bóng đá
+
+# Bài hành chính / chính luận / quy hoạch khô khan
+bài 1:
+kỳ 1:
+hội nghị
+nghị quyết
+quy hoạch đô thị
+
+# Tin chính trị / ngoại giao nghi lễ (ít tương tác & nhạy cảm kiểm duyệt)
+thủ tướng
+chủ tịch nước
+tổng bí thư
+bộ chính trị
+quốc hội
+lễ đón chính thức
+thăm chính thức
+ban chấp hành trung ương
+
+# Tin y tế nặng / bệnh lý nhạy cảm (dễ bóp tương tác & khó gắn Affiliate)
+nguy kịch
+ung thư
+hồi sức
+cấp cứu
+sốc tim

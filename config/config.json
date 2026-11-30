@@ -1,0 +1,68 @@
+{
+  "profile": "auto",
+  "video_count": 3,
+  "mix_ratio": {
+    "huong_a": 1,
+    "huong_b": 2
+  },
+  "voice": {
+    "huong_a": "vi-VN-HoaiMyNeural",
+    "huong_b": "vi-VN-NamMinhNeural",
+    "rate": "+10%"
+  },
+  "ollama": {
+    "base_url": "http://localhost:11434",
+    "model": "qwen2.5:3b",
+    "keep_alive": 0,
+    "timeout": 60
+  },
+  "collector": {
+    "request_timeout": 15,
+    "article_timeout": 10,
+    "max_retries_failed": 2,
+    "pending_timeout_hours": 2,
+    "min_title_length": 12,
+    "min_rss_summary_length": 35,
+    "min_trends_summary_length": 40,
+    "min_excerpt_length": 100
+  },
+  "rss_sources": {
+    "huong_a": [
+      {
+        "name": "genk_thu_thuat",
+        "url": "https://genk.vn/rss/thu-thuat.rss"
+      },
+      {
+        "name": "vnexpress_doi_song",
+        "url": "https://vnexpress.net/rss/doi-song.rss"
+      },
+      {
+        "name": "vnexpress_suc_khoe",
+        "url": "https://vnexpress.net/rss/suc-khoe.rss"
+      },
+      {
+        "name": "thanhnien_cong_nghe",
+        "url": "https://thanhnien.vn/rss/cong-nghe.rss"
+      }
+    ],
+    "huong_b": [
+      {
+        "name": "google_trends_vn",
+        "type": "google_trends",
+        "url": "https://trends.google.com/trending/rss?geo=VN"
+      },
+      {
+        "name": "vnexpress_giai_tri",
+        "url": "https://vnexpress.net/rss/giai-tri.rss"
+      }
+    ]
+  },
+  "video": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "min_image_width": 600,
+    "music_volume": 0.11,
+    "font_file": "BeVietnamPro-ExtraBold.ttf"
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "min_keyword_hits": 2,
+  "huong_a_categories": [
+    {
+      "id": "nha_bep",
+      "keywords": ["bếp", "nấu ăn", "tủ lạnh", "chảo", "dầu mỡ", "thực phẩm", "rửa chén", "lò vi sóng", "nồi chiên"],
+      "product_name": "Bộ dụng cụ nhà bếp tiện ích (Chổi cọ / Bình xịt dầu / Hộp bảo quản)",
+      "cta": "Mình để sẵn món đồ bếp giúp làm nhanh gọn hơn ở giỏ hàng/bình luận ghim bên dưới nhé!",
+      "affiliate_link": "https://shope.ee/THAY_LINK_NHA_BEP_CUA_BAN"
+    },
+    {
+      "id": "don_nha",
+      "keywords": ["dọn nhà", "vệ sinh", "bụi", "ẩm mốc", "mùi hôi", "quần áo", "giặt", "tẩy rửa", "phòng tắm", "nhà cửa"],
+      "product_name": "Chai xịt tẩy đa năng & Dụng cụ vệ sinh nhà cửa",
+      "cta": "Ai hay phải dọn dẹp nhanh xem thử món này ở giỏ hàng/link ghim nhé, cực tiết kiệm thời gian!",
+      "affiliate_link": "https://shope.ee/THAY_LINK_DON_NHA_CUA_BAN"
+    },
+    {
+      "id": "cong_nghe_sac",
+      "keywords": ["sạc", "cáp sạc", "củ sạc", "chai pin", "pin điện thoại", "hết pin", "sạc dự phòng", "tản nhiệt", "tai nghe", "đế sạc"],
+      "product_name": "Cáp sạc nhanh / Đế tản nhiệt / Phụ kiện công nghệ chính hãng",
+      "cta": "Link phụ kiện chuẩn chống chai pin & tối ưu thiết bị mình ghim ngay dưới bình luận nhé!",
+      "affiliate_link": "https://shope.ee/THAY_LINK_CONG_NGHE_CUA_BAN"
+    },
+    {
+      "id": "giac_ngu_suc_khoe",
+      "keywords": ["ngủ", "mất ngủ", "đau lưng", "cổ vai gáy", "sức khỏe", "mắt", "ngồi lâu", "văn phòng", "uống nước", "tập thể dục"],
+      "product_name": "Gối công thái học / Bình giữ nhiệt / Đèn chống cận bảo vệ sức khỏe",
+      "cta": "Dân văn phòng hay thức khuya tham khảo ngay món hỗ trợ giấc ngủ & cột sống ở link ghim bên dưới nha!",
+      "affiliate_link": "https://shope.ee/THAY_LINK_SUC_KHOE_CUA_BAN"
+    }
+  ],
+  "default": {
+    "id": "gia_dung_chung",
+    "product_name": "Top đồ gia dụng & tiện ích thông minh giá bình dân",
+    "cta": "Xem thêm các món đồ tiện ích giúp cuộc sống nhẹ nhàng hơn tại giỏ hàng/link ghim bên dưới nhé!",
+    "affiliate_link": "https://shope.ee/THAY_LINK_TONG_HOP_CUA_BAN"
+  }
+}
