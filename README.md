@@ -1,108 +1,75 @@
-# Auto Shorts Tool (Traffic Automation - Chi phí 0đ)
+# Auto Shorts Tool — Realtime Live-Radar & 1-Click Video (Chi phí 0đ)
 
-Hệ thống tự động sản xuất video ngắn dọc `9:16` (`1080x1920`) tối ưu cho **TikTok, Facebook Reels và YouTube Shorts** với chi phí vận hành **0đ**:
-- Thu thập tin/mẹo tiếng Việt từ RSS công khai & Google Trends VN, tự lọc từ khóa rủi ro (`blacklist.txt`) và chống trùng bài bằng SQLite (`data/history.db`).
-- Viết lại kịch bản `85–125` từ theo 2 hướng (**Hướng A**: Mẹo vặt/Đời sống/Công nghệ gắn Affiliate; **Hướng B**: Tin hot/Giải trí kéo reach & follow), tự chuẩn hóa cách đọc tiếng Việt cho TTS (`TP.HCM`, `VNeID`, `CCCD`, `BHXH`, `PGS`, `BS`, `3.000W`, `29-11`, `5 triệu đồng/lượng`...) và tách riêng `caption.txt`.
-- Hỗ trợ chạy **Hybrid 2 máy**:
-  - **PC có GPU (ví dụ GTX 1060 + 16GB RAM):** Tự dùng `Ollama` (`qwen2.5:3b`, `keep_alive: 0` để xả VRAM) và render GPU `h264_nvenc` (nếu khả dụng).
-  - **Laptop 8GB RAM không GPU:** Tự dùng chế độ `template` siêu nhẹ và render CPU `libx264 -preset veryfast`.
-- Tự động lấy ảnh bài gốc (`>= 600px`, cắt viền bỏ logo), chạy hiệu ứng **Ken Burns** đổi ảnh mỗi `5.5` giây trên nền mờ `9:16`, gắn hộp tiêu đề `TopHook`, phụ đề tiếng Việt chuẩn font `Be Vietnam Pro ExtraBold` theo từng cụm `2–4` từ tách theo dấu câu, chuẩn hóa giọng đọc (`loudnorm`) và trộn nhạc nền (`normalize=0`, `fade-out` cuối video).
+Hệ thống sản xuất video ngắn dọc `9:16` (`1080x1920`) theo kiến trúc **Realtime (thời gian thực)** chạy cục bộ tại `http://127.0.0.1:8765`, chi phí **0đ** (KHÔNG dùng API key trả phí):
+
+- **Không khung giờ cứng, không Task Scheduler, không mở Excel đánh dấu `x`**: Mở dashboard bất cứ lúc nào rảnh để xem **Giá vàng ngay phút này** + **Tin/Hashtag vừa bùng nổ** và bấm **1 nút** xuất video ngay.
+- **Thẻ Giá vàng Realtime (`modules/gold_realtime.py`)**:
+  - Lấy trực tiếp giá vàng miếng **SJC** (`sjc.com.vn` JSON) + vàng nhẫn **9999** (`SJC`, `PNJ`, `DOJI`, `Bảo Tín Minh Châu` với fallback **24h / Webgia / CafeF**), đối chiếu biến động trong `data/gold_snapshots.json` và gắn cảnh báo **`BIẾN ĐỘNG MẠNH`** khi tăng/giảm `>= 300.000đ/lượng`.
+  - Render **3 slide 1080x1920** sắc nét bằng HTML/CSS + Playwright (nền navy `#0B1120`, chữ vàng `#F5C542`, tôn trọng safe-zone `180px` trên / `420px` dưới) kèm kịch bản súc tích `22–28s` (`60–80` từ) xuất thẳng vào `output/YYYY-MM-DD/HHMM_gia_vang/`.
+- **Radar Xu hướng Realtime (`modules/realtime_radar.py`)**:
+  - **Google Trends VN**: tính chính xác tuổi theo phút (`"18 phút trước"`, `"2 giờ trước"`), ưu tiên tin nóng trong `1–6` giờ (tối đa `12h`, `approx_traffic >= 2000`), lọc `config/blacklist.txt` và phân loại **`Gắn link Affiliate`** / **`Kéo view / Follow`**.
+  - **TikTok Creative Center VN (Playwright 0đ)**: bắt Top Hashtag đang tăng (`is_promoted` bị loại bỏ) + âm thanh thịnh hành.
+- **Trợ lý Clip AI & Hậu kỳ 1-Click (`modules/ai_trend_helper.py`)**:
+  - Gợi ý **3 ý tưởng clip AI ngay lúc này** (Viggle AI, Kling/Hailuo/Dreamina, Hài/Đố vui) kèm prompt tiếng Anh 1-click Copy.
+  - Chuẩn hóa clip `.mp4` từ Viggle/Kling/Dreamina về `1080x1920` 30fps, giữ nguyên âm thanh gốc và gắn thanh `TopHook` 2 dòng -> `output/YYYY-MM-DD/HHMM_ai_trend/video.mp4`.
+- **Giọng nữ tự nhiên khóa cứng & Kịch bản chuẩn sự thật**:
+  - Khóa mặc định **`vi-VN-HoaiMyNeural`** (`edge-tts`, `rate="+0%"`, không `pitch`, không hạ tông bass, nghỉ `0.28s`/`0.45s`, `acompressor threshold=-18dB:ratio=2.5`). Xóa hẳn Piper TTS và đặt `"allow_gtts_fallback": false`.
+  - Mặc định `"script_mode": "extractive"` chống AI bịa đặt; tự chuẩn hóa thuật ngữ vàng (`SJC -> ét gi xi`, `PNJ -> pi en gi`, `DOJI -> đô gi`, `9999 -> bốn số chín`, `triệu đồng/lượng -> triệu đồng mỗi lượng`), giờ `HH:MM`, ngày tháng `1/12`, `30/4`, `1/5`, `2/9`, `10/3 âm lịch`...
+  - Bài báo có `>= 2` ảnh thật đạt chuẩn sẽ chỉ xoay vòng bộ ảnh thật (Ken Burns xen kẽ), không gọi stock ngoại lai từ Openverse/Wikimedia.
 
 ---
 
-## 1. Cấu trúc thư mục
+## 1. Cấu trúc chính
 
 ```text
 auto_shorts_tool/
-├── auto_shorts.py              # Script điều phối chạy 1-click chính
+├── realtime_app.py             # Dashboard cục bộ FastAPI + Uvicorn (http://127.0.0.1:8765)
+├── run_realtime.bat            # Bấm đúp để khởi chạy Dashboard & mở trình duyệt
+├── auto_shorts.py              # CLI nhanh (--radar-now, --gold-now, --url ... --trend ...)
 ├── config/
-│   ├── config.json             # Cấu hình profile (auto/pc/laptop), RSS URLs, tỷ lệ mix, video
-│   ├── blacklist.txt           # Từ khóa nhạy cảm/rủi ro/hành chính để lọc bỏ
-│   └── affiliate_catalog.json  # Danh mục sản phẩm & link Affiliate tự khớp cho Hướng A
-├── assets/
-│   └── fonts/                  # Đóng gói sẵn BeVietnamPro-ExtraBold.ttf cho FFmpeg
+│   ├── config.json             # Cấu hình voice HoaiMyNeural, extractive, video 1080x1920
+│   ├── blacklist.txt           # Lọc chính trị, chiến sự, y tế nặng, PR bất động sản
+│   └── affiliate_catalog.json  # Danh mục sản phẩm & link Affiliate
 ├── modules/
-│   ├── collector.py            # Module 1: Cào RSS/Trends + lọc blacklist + ảnh + SQLite history
-│   ├── script_writer.py        # Module 2: Chuẩn hóa TTS + Ollama/Template + caption.txt
-│   └── video_builder.py        # Module 3: edge-tts/gTTS + ASS subtitles + Ken Burns + FFmpeg
-├── backgrounds/
-│   ├── meo_vat/                # (Tùy chọn) Video nền .mp4 cho Hướng A
-│   └── tin_hot/                # (Tùy chọn) Video nền .mp4 cho Hướng B
-├── music/                      # Thả 3–5 file nhạc nền .mp3 không bản quyền vào đây
-├── data/                       # Lưu history.db (trạng thái pending/done/failed)
-├── temp/                       # File tạm trong lúc render (tự xóa sau mỗi video)
-├── logs/                       # Nhật ký chạy run.log
-└── output/                     # Thành phẩm theo ngày: output/YYYY-MM-DD/<ten_video>/ (video.mp4 + caption.txt)
+│   ├── gold_realtime.py        # Giá vàng Realtime SJC/9999 + 3 slide Playwright + MP4 builder
+│   ├── realtime_radar.py       # Radar Google Trends VN (tính phút/giờ) + TikTok CC
+│   ├── ai_trend_helper.py      # 3 prompt clip AI + Hậu kỳ 9:16 cho clip Viggle/Kling
+│   ├── collector.py            # Bóc nội dung sạch & ảnh từ URL + RSS dự phòng
+│   ├── script_writer.py        # Kịch bản extractive + chuẩn hóa TTS vàng/giờ/ngày
+│   └── video_builder.py        # edge-tts HoaiMyNeural + ASS subtitles + FFmpeg
+├── assets/fonts/               # Font BeVietnamPro-ExtraBold.ttf đóng gói sẵn
+├── data/                       # history.db, gold_snapshots.json, realtime_state.json
+├── output/                     # Thành phẩm: output/YYYY-MM-DD/<folder>/video.mp4 & caption.txt
+└── temp/                       # Tự dọn sạch sau mỗi video
 ```
 
 ---
 
-## 2. Yêu cầu cài đặt (chỉ làm 1 lần trên mỗi máy)
+## 2. Cài đặt lần đầu (Windows `.venv`)
 
-1. **Python 3.10+**
-2. **FFmpeg & FFprobe** đã có trong `PATH`:
-   - **Windows (PowerShell):**
-     ```powershell
-     winget install Gyan.FFmpeg
-     ```
-     *(Sau khi cài, mở lại cửa sổ PowerShell/Terminal mới để nhận `PATH`.)*
-   - **macOS (Terminal):**
-     ```bash
-     brew install ffmpeg
-     ```
-3. *(Tùy chọn cho PC có GPU)* **Ollama local:** Cài [Ollama](https://ollama.com/) và kéo model nhẹ `qwen2.5:3b`:
+1. Cài **Python 3.10+** và **FFmpeg (`winget install Gyan.FFmpeg`)**.
+2. Cài thư viện & trình duyệt Playwright vào `.venv`:
    ```powershell
-   ollama pull qwen2.5:3b
+   python -m venv .venv
+   .\.venv\Scripts\pip install -r requirements.txt
+   .\.venv\Scripts\playwright install chromium
    ```
-   Khi chạy `auto_shorts.py` với `"profile": "auto"` trong `config/config.json`, tool tự nhận diện Ollama nếu đang chạy trên PC; nếu không có Ollama (như trên Laptop 8GB), tool tự chuyển sang chế độ `template` siêu nhẹ.
+3. *(Tùy chọn)* Thêm nhạc nền `.mp3` không bản quyền vào `music/`, video nền `.mp4` dự phòng vào `backgrounds/`, và cập nhật link Affiliate trong `config/affiliate_catalog.json`.
 
 ---
 
-## 3. Tải mã nguồn & Chuẩn bị trước khi chạy
+## 3. Cách sử dụng hằng ngày
 
-```bash
-git clone https://github.com/CongHauHT02/Traffic-Automation.git
-cd Traffic-Automation
-```
+### Cách 1 (Khuyên dùng): Dashboard Realtime 1-Click
+- Nhấp đúp **`run_realtime.bat`** (hoặc chạy `.\.venv\Scripts\python.exe realtime_app.py`).
+- Trình duyệt mở **`http://127.0.0.1:8765`**:
+  - Bấm **`Tạo Video Giá Vàng Ngay`** khi thấy vàng biến động -> xuất `output/YYYY-MM-DD/HHMM_gia_vang/video.mp4`.
+  - Bấm **`Dựng Video Ngay`** cạnh xu hướng đang nổ (hoặc dán link bất kỳ bài báo nào) -> xuất video kèm `caption.txt`.
+  - Vào tab **Trend TikTok & Ý tưởng Clip AI** để copy prompt Viggle/Kling và upload file `.mp4` thô để **`Hậu kỳ 9:16 Ngay`**.
 
-1. **Thêm nhạc nền (khuyên dùng):** Tải `3–5` file `.mp3` không bản quyền (từ YouTube Audio Library hoặc Pixabay Music) thả vào thư mục `music/`.
-2. **Thêm video nền dự phòng (tùy chọn):** Thả clip `.mp4` dọc/ngang không bản quyền vào `backgrounds/meo_vat/` và `backgrounds/tin_hot/` (dùng khi bài báo không có ảnh đạt chuẩn `>= 600px`).
-3. **Điền link Affiliate thật:** Mở `config/affiliate_catalog.json` và thay các link mẫu `THAY_LINK_...` bằng link Affiliate của bạn (nếu bài Hướng A không khớp rõ nhóm sản phẩm nào, tool sẽ giữ CTA hỏi tương tác chung và ghi chú `[Chưa khớp sản phẩm...]` trong `caption.txt`).
-4. **Tùy chỉnh thông số (nếu cần):** Mở `config/config.json` để chỉnh `video_count`, `mix_ratio` (`huong_a` / `huong_b`), danh sách `rss_sources` hoặc `profile` (`"auto"`, `"pc"`, `"laptop"`).
-
----
-
-## 4. Cách chạy
-
-### Chạy 1-click hằng ngày
-- **Trên Windows:** Nhấp đúp **`run_windows.bat`** (tự tạo `.venv`, cài thư viện trong `requirements.txt` và chạy `auto_shorts.py`).
-  Hoặc chạy trực tiếp bằng PowerShell:
-  ```powershell
-  python -m venv .venv
-  .\.venv\Scripts\pip install -r requirements.txt
-  .\.venv\Scripts\python.exe auto_shorts.py
-  ```
-- **Trên macOS:**
-  ```bash
-  chmod +x run_macos.sh
-  ./run_macos.sh
-  ```
-
-Thành phẩm mỗi ngày nằm gọn trong **`output/YYYY-MM-DD/<ten_video>/`**, mỗi thư mục gồm **`video.mp4`** và **`caption.txt`**.
-
-### Chạy kiểm tra riêng từng module
+### Cách 2: Lệnh CLI nhanh
 ```powershell
-.\.venv\Scripts\python.exe -m modules.collector
-.\.venv\Scripts\python.exe -m modules.script_writer
-.\.venv\Scripts\python.exe -m modules.video_builder
+.\.venv\Scripts\python.exe auto_shorts.py --radar-now
+.\.venv\Scripts\python.exe auto_shorts.py --gold-now
+.\.venv\Scripts\python.exe auto_shorts.py --url "https://vnexpress.net/..." --trend "từ khóa"
 ```
-
----
-
-## 5. Lưu ý vận hành 15 phút/ngày & Đồng bộ 2 máy
-
-- **Chính sách link Affiliate theo nền tảng:**
-  - **TikTok:** Gắn **Giỏ hàng vàng** (khi đủ điều kiện) hoặc điều hướng về **Link Bio**.
-  - **Facebook Reels:** Ghim link Affiliate rút gọn + tên sản phẩm ở **bình luận đầu tiên**.
-  - **YouTube Shorts:** Không hỗ trợ link bấm được trong bình luận/mô tả Shorts — dùng bình luận ghim để kéo thảo luận và điều hướng sang **Link Bio của kênh** hoặc **Video liên quan (Related Video)**.
-- **Đồng bộ giữa PC ở nhà và Laptop đi xa:** Vì `data/history.db` không đẩy lên Git (đã đưa vào `.gitignore`), nếu bạn chạy xen kẽ cả PC và Laptop cho cùng 1 kênh, hãy copy/đồng bộ thư mục `data/` (qua Google Drive/OneDrive) để 2 máy không dựng trùng bài cũ.

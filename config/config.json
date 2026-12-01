@@ -1,5 +1,6 @@
 {
   "profile": "auto",
+  "script_mode": "extractive",
   "video_count": 3,
   "mix_ratio": {
     "huong_a": 1,
@@ -7,8 +8,23 @@
   },
   "voice": {
     "huong_a": "vi-VN-HoaiMyNeural",
-    "huong_b": "vi-VN-NamMinhNeural",
-    "rate": "+10%"
+    "huong_b": "vi-VN-HoaiMyNeural",
+    "gold": "vi-VN-HoaiMyNeural",
+    "rate": "+0%",
+    "sentence_pause_sec": 0.28,
+    "cta_pause_sec": 0.45,
+    "review_studio_filter": false,
+    "allow_gtts_fallback": false,
+    "clone_sample_path": "assets/voice_sample.wav",
+    "clone_sample_text": "",
+    "clone_require_gpu": true
+  },
+  "tts_provider": {
+    "preferred": "auto",
+    "fpt_api_key": "",
+    "fpt_voice": "banmai",
+    "viettel_token": "",
+    "viettel_voice": "hn-quynhanh"
   },
   "ollama": {
     "base_url": "http://localhost:11434",
@@ -21,6 +37,9 @@
     "article_timeout": 10,
     "max_retries_failed": 2,
     "pending_timeout_hours": 2,
+    "max_age_hours": 10,
+    "require_today_vn": true,
+    "scan_limit": 30,
     "min_title_length": 12,
     "min_rss_summary_length": 35,
     "min_trends_summary_length": 40,
@@ -47,13 +66,21 @@
     ],
     "huong_b": [
       {
-        "name": "google_trends_vn",
-        "type": "google_trends",
-        "url": "https://trends.google.com/trending/rss?geo=VN"
+        "name": "vnexpress_tin_moi_nhat",
+        "url": "https://vnexpress.net/rss/tin-moi-nhat.rss"
+      },
+      {
+        "name": "thanhnien_thoi_su",
+        "url": "https://thanhnien.vn/rss/thoi-su.rss"
       },
       {
         "name": "vnexpress_giai_tri",
         "url": "https://vnexpress.net/rss/giai-tri.rss"
+      },
+      {
+        "name": "google_trends_vn",
+        "type": "google_trends",
+        "url": "https://trends.google.com/trending/rss?geo=VN"
       }
     ]
   },
@@ -62,7 +89,15 @@
     "height": 1920,
     "fps": 30,
     "min_image_width": 600,
+    "max_image_aspect_portrait": 1.35,
+    "target_image_count": 5,
+    "enable_stock_fallback": false,
+    "min_article_images_before_stock": 2,
+    "card_max_width": 1020,
+    "card_max_height": 960,
     "music_volume": 0.11,
-    "font_file": "BeVietnamPro-ExtraBold.ttf"
+    "font_file": "BeVietnamPro-ExtraBold.ttf",
+    "pexels_api_key": "",
+    "pixabay_api_key": ""
   }
 }

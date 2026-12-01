@@ -39,9 +39,18 @@ kích dục
 khiêu dâm
 18+
 
-# Chủ đề nhạy cảm / bạo loạn
+# Chủ đề nhạy cảm / bạo loạn / xung đột quân sự
 khủng bố
 chiến tranh
+tấn công
+tập kích
+vũ khí
+quân sự
+israel
+iran
+nato
+gaza
+ukraine
 bạo loạn
 biểu tình
 
@@ -78,3 +87,9 @@ ung thư
 hồi sức
 cấp cứu
 sốc tim
+
+# Tin PR dự án bất động sản / doanh nghiệp
+mô hình tích hợp tại
+khu đô thị
+ra mắt phân khu
+chào bán dự án

@@ -5,6 +5,12 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Local optional API secrets (FPT.AI / Viettel AI / Pexels / Pixabay)
+config/tts_secrets.json
+
+# Offline local TTS models (downloaded automatically on first use)
+models/
+
 # Runtime outputs, logs, temp & local SQLite history
 temp/*
 !temp/.gitkeep

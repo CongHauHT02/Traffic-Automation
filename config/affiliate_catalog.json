@@ -3,31 +3,52 @@
   "huong_a_categories": [
     {
       "id": "nha_bep",
-      "keywords": ["bếp", "nấu ăn", "tủ lạnh", "chảo", "dầu mỡ", "thực phẩm", "rửa chén", "lò vi sóng", "nồi chiên"],
-      "product_name": "Bộ dụng cụ nhà bếp tiện ích (Chổi cọ / Bình xịt dầu / Hộp bảo quản)",
-      "cta": "Mình để sẵn món đồ bếp giúp làm nhanh gọn hơn ở giỏ hàng/bình luận ghim bên dưới nhé!",
+      "keywords": ["bếp", "nấu ăn", "tủ lạnh", "chảo", "dầu mỡ", "thực phẩm", "rửa chén", "lò vi sóng", "nồi chiên", "gia dụng"],
+      "product_name": "Bộ dụng cụ nhà bếp & gia dụng tiện ích (Chổi cọ / Bình xịt dầu / Hộp bảo quản)",
+      "cta": "Mình để sẵn món đồ bếp & gia dụng giúp làm nhanh gọn hơn ở giỏ hàng/bình luận ghim bên dưới nhé!",
       "affiliate_link": "https://shope.ee/THAY_LINK_NHA_BEP_CUA_BAN"
     },
     {
       "id": "don_nha",
-      "keywords": ["dọn nhà", "vệ sinh", "bụi", "ẩm mốc", "mùi hôi", "quần áo", "giặt", "tẩy rửa", "phòng tắm", "nhà cửa"],
-      "product_name": "Chai xịt tẩy đa năng & Dụng cụ vệ sinh nhà cửa",
+      "keywords": ["dọn nhà", "vệ sinh", "bụi", "ẩm mốc", "mùi hôi", "quần áo", "giặt", "tẩy rửa", "phòng tắm", "nhà cửa", "tết", "noel"],
+      "product_name": "Chai xịt tẩy đa năng, dụng cụ dọn nhà & trang trí lễ Tết",
       "cta": "Ai hay phải dọn dẹp nhanh xem thử món này ở giỏ hàng/link ghim nhé, cực tiết kiệm thời gian!",
       "affiliate_link": "https://shope.ee/THAY_LINK_DON_NHA_CUA_BAN"
     },
     {
       "id": "cong_nghe_sac",
-      "keywords": ["sạc", "cáp sạc", "củ sạc", "chai pin", "pin điện thoại", "hết pin", "sạc dự phòng", "tản nhiệt", "tai nghe", "đế sạc"],
-      "product_name": "Cáp sạc nhanh / Đế tản nhiệt / Phụ kiện công nghệ chính hãng",
+      "keywords": ["sạc", "cáp sạc", "củ sạc", "chai pin", "pin điện thoại", "hết pin", "sạc dự phòng", "tản nhiệt", "tai nghe", "đế sạc", "điện thoại", "iphone", "smartphone", "công nghệ", "chatgpt"],
+      "product_name": "Cáp sạc nhanh / Sạc dự phòng / Phụ kiện công nghệ chính hãng",
       "cta": "Link phụ kiện chuẩn chống chai pin & tối ưu thiết bị mình ghim ngay dưới bình luận nhé!",
       "affiliate_link": "https://shope.ee/THAY_LINK_CONG_NGHE_CUA_BAN"
     },
     {
       "id": "giac_ngu_suc_khoe",
-      "keywords": ["ngủ", "mất ngủ", "đau lưng", "cổ vai gáy", "sức khỏe", "mắt", "ngồi lâu", "văn phòng", "uống nước", "tập thể dục"],
-      "product_name": "Gối công thái học / Bình giữ nhiệt / Đèn chống cận bảo vệ sức khỏe",
-      "cta": "Dân văn phòng hay thức khuya tham khảo ngay món hỗ trợ giấc ngủ & cột sống ở link ghim bên dưới nha!",
+      "keywords": ["ngủ", "mất ngủ", "đau lưng", "cổ vai gáy", "sức khỏe", "mắt", "ngồi lâu", "văn phòng", "uống nước", "tập thể dục", "giảm cân", "mỡ máu"],
+      "product_name": "Gối công thái học / Máy massage cổ vai gáy / Bình giữ nhiệt bảo vệ sức khỏe",
+      "cta": "Dân văn phòng hay thức khuya tham khảo ngay món hỗ trợ giấc ngủ & sức khỏe ở link ghim bên dưới nha!",
       "affiliate_link": "https://shope.ee/THAY_LINK_SUC_KHOE_CUA_BAN"
+    },
+    {
+      "id": "bui_min_khong_khi",
+      "keywords": ["bụi mịn", "ô nhiễm", "không khí", "aqi", "pm2.5", "khói bụi", "hô hấp", "khẩu trang"],
+      "product_name": "Máy lọc không khí mini & Khẩu trang lọc bụi mịn PM2.5",
+      "cta": "Mùa bụi mịn tăng cao, bạn tham khảo ngay khẩu trang lọc mịn & máy lọc không khí ở link ghim bên dưới nhé!",
+      "affiliate_link": "https://shope.ee/THAY_LINK_KHONG_KHI_CUA_BAN"
+    },
+    {
+      "id": "thoi_tiet_chong_nang",
+      "keywords": ["rét", "lạnh", "mưa", "bão", "nắng nóng", "chống nắng", "tia uv", "thời tiết", "nồm"],
+      "product_name": "Áo khoác giữ nhiệt / Ô dù gấp gọn / Kem chống nắng & hút ẩm",
+      "cta": "Thời tiết thất thường, bạn xem thêm đồ giữ ấm & chống nắng tiện lợi ở giỏ hàng/link ghim bên dưới nhé!",
+      "affiliate_link": "https://shope.ee/THAY_LINK_THOI_TIET_CUA_BAN"
+    },
+    {
+      "id": "lam_dep_skincare",
+      "keywords": ["skincare", "làm đẹp", "dưỡng da", "mỹ phẩm", "mụn", "kem dưỡng", "chống lão hóa", "tóc"],
+      "product_name": "Sữa rửa mặt dịu nhẹ / Serum dưỡng ẩm & chăm sóc da",
+      "cta": "Mình có để sẵn gợi ý sản phẩm chăm sóc da lành tính dễ dùng ở link ghim bên dưới cho bạn tham khảo nhé!",
+      "affiliate_link": "https://shope.ee/THAY_LINK_LAM_DEP_CUA_BAN"
     }
   ],
   "default": {

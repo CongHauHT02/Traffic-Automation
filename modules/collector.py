@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import html
+import json
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
@@ -18,6 +23,11 @@ from modules import BASE_DIR, get_logger, load_config
 
 DEFAULT_DB_PATH = BASE_DIR / "data" / "history.db"
 DEFAULT_BLACKLIST_PATH = BASE_DIR / "config" / "blacklist.txt"
+REVIEW_CSV_PATH = BASE_DIR / "data" / "duyet_tin.csv"
+TRENDS_TODAY_CSV_PATH = BASE_DIR / "data" / "trends_today.csv"
+SCAN_CACHE_PATH = BASE_DIR / "data" / "scan_cache.json"
+CSV_COLUMNS = ("Chon", "Ma_bai", "Huong", "Nguon", "Thoi_gian", "So_anh", "Tieu_de", "Tom_tat", "Link")
+VN_TZ = timezone(timedelta(hours=7))
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoShortsVN/1.0"}
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -119,9 +129,13 @@ class _ArticleParser(HTMLParser):
         self._skip_depth = 0
         self._skip_tag_stack: list[str] = []
         self._in_p = False
+        self._in_h1 = False
         self._buf: list[str] = []
+        self._h1_buf: list[str] = []
         self.paragraphs: list[str] = []
         self.og_image: str | None = None
+        self.og_title: str = ""
+        self.h1_title: str = ""
         self.meta_desc: str = ""
         self.article_images: list[str] = []
 
@@ -148,10 +162,17 @@ class _ArticleParser(HTMLParser):
                 og = attr_map.get("content", "")
                 if _is_candidate_article_img(og) and not self.og_image:
                     self.og_image = og
+            elif meta_key in ("og:title", "twitter:title"):
+                t_val = clean_html(attr_map.get("content", ""))
+                if t_val and not self.og_title:
+                    self.og_title = t_val
             elif meta_key in ("description", "og:description"):
                 desc = clean_html(attr_map.get("content", ""))
                 if len(desc) > len(self.meta_desc) and has_vietnamese_text(desc, min_markers=2):
                     self.meta_desc = desc
+        elif tag_l == "h1" and self._skip_depth == 0 and not self.h1_title:
+            self._in_h1 = True
+            self._h1_buf = []
         elif tag_l in ("img", "source") and self._skip_depth == 0:
             picked = ""
             for key in ("data-srcset", "srcset"):
@@ -178,6 +199,13 @@ class _ArticleParser(HTMLParser):
             if self._skip_depth > 0:
                 self._skip_depth -= 1
             return
+        if tag_l == "h1" and self._in_h1:
+            self._in_h1 = False
+            h1_txt = re.sub(r"\s+", " ", html.unescape("".join(self._h1_buf))).strip()
+            if h1_txt and not self.h1_title:
+                self.h1_title = clean_html(h1_txt)
+            self._h1_buf = []
+            return
         if tag_l == "p" and self._in_p:
             self._in_p = False
             text = re.sub(r"\s+", " ", html.unescape("".join(self._buf))).strip()
@@ -188,6 +216,8 @@ class _ArticleParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_p and self._skip_depth == 0:
             self._buf.append(data)
+        elif self._in_h1 and self._skip_depth == 0:
+            self._h1_buf.append(data)
 
 
 def _utc_now() -> datetime:
@@ -205,6 +235,37 @@ def _parse_utc_iso(ts: str) -> datetime | None:
         return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def parse_pub_date(raw_val: str) -> datetime | None:
+    """Parse RSS RFC-2822 / ISO-8601 pubDate (handling 2-digit years and timezone offsets) into UTC datetime."""
+    text = (raw_val or "").strip()
+    if not text:
+        return None
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=VN_TZ)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=VN_TZ)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _extract_item_pub_date(el: ET.Element) -> datetime | None:
+    for tag in ("pubDate", "published", "updated", "{http://purl.org/dc/elements/1.1/}date"):
+        raw = el.findtext(tag)
+        if raw:
+            parsed = parse_pub_date(raw)
+            if parsed is not None:
+                return parsed
+    return None
 
 
 _DATELINE_PREFIX_RE = re.compile(
@@ -457,8 +518,10 @@ def fetch_source_items(
     track: str,
     timeout: int = 15,
     min_title_length: int = 12,
+    max_age_hours: float | None = 10.0,
+    require_today_vn: bool = True,
 ) -> list[dict]:
-    """Fetch and normalize items from either a Google Trends RSS or standard Vietnamese RSS feed."""
+    """Fetch, validate <pubDate> (today UTC+7 & <= max_age_hours), and sort newest-first items from RSS / Google Trends feeds."""
     name = source_cfg["name"]
     url = source_cfg["url"]
     source_type = source_cfg.get("type", "rss")
@@ -467,8 +530,20 @@ def fetch_source_items(
     resp.raise_for_status()
     root = ET.fromstring(resp.content)
 
+    now_utc = _utc_now()
+    today_vn = now_utc.astimezone(VN_TZ).date()
     parsed: list[dict] = []
     for el in root.findall(".//item"):
+        pub_dt = _extract_item_pub_date(el)
+        if pub_dt is None:
+            continue
+        if require_today_vn and pub_dt.astimezone(VN_TZ).date() != today_vn:
+            continue
+        if max_age_hours is not None and max_age_hours > 0:
+            age_hours = (now_utc - pub_dt).total_seconds() / 3600.0
+            if age_hours > max_age_hours or age_hours < -2.0:
+                continue
+
         raw_title = el.findtext("title") or ""
         title = clean_html(raw_title)
         if not title:
@@ -508,6 +583,8 @@ def fetch_source_items(
             article_url = link
             item_id = make_item_id(source_type, article_url, title)
 
+        published_ts = pub_dt.timestamp() if pub_dt else 0.0
+        published_str = pub_dt.astimezone(VN_TZ).strftime("%Y-%m-%d %H:%M") if pub_dt else ""
         parsed.append(
             {
                 "item_id": item_id,
@@ -519,8 +596,12 @@ def fetch_source_items(
                 "body_excerpt": summary,
                 "url": article_url,
                 "images": _extract_images(el, raw_desc),
+                "published_ts": published_ts,
+                "published_str": published_str,
             }
         )
+
+    parsed.sort(key=lambda x: x["published_ts"], reverse=True)
     return parsed
 
 
@@ -530,18 +611,18 @@ _ACTIONABLE_HINT_RE = re.compile(
 )
 
 
-def fetch_article_excerpt(
+def fetch_article_details(
     url: str,
-    fallback_summary: str,
+    fallback_summary: str = "",
     timeout: int = 10,
     max_paragraphs: int = 3,
     max_chars: int = 750,
     max_images: int = 10,
     prefer_actionable: bool = False,
-) -> tuple[str, list[str]]:
-    """Fetch leading <p> paragraphs (plus actionable/tail paragraph for huong_a) and up to max_images."""
+) -> dict[str, Any]:
+    """Fetch article title, leading <p> excerpt, meta description, and up to max_images in one HTTP call."""
     if not url or not url.startswith("http") or "trends.google.com" in url:
-        return fallback_summary, []
+        return {"title": "", "summary": fallback_summary, "excerpt": fallback_summary, "images": []}
 
     try:
         resp = requests.get(url, headers=HEADERS, timeout=timeout)
@@ -579,7 +660,6 @@ def fetch_article_excerpt(
             if len(good_paras) >= max_paragraphs or total_len >= max_chars:
                 break
 
-        # For how-to/tips (huong_a), also append an actionable/solution paragraph from later in the article if missed
         if prefer_actionable and len(clean_paras) > len(good_paras):
             tail_candidates = [
                 p for p in clean_paras[len(good_paras) :] if _ACTIONABLE_HINT_RE.search(p)
@@ -588,7 +668,6 @@ def fetch_article_excerpt(
             if chosen_tail not in good_paras:
                 good_paras.append(chosen_tail)
 
-        # Put verified og:image/twitter:image cover first so UI icons can never crowd it out, then in-article images
         imgs: list[str] = []
         seen_keys: set[str] = set()
         for img_url in [*([parser.og_image] if parser.og_image else []), *parser.article_images]:
@@ -600,38 +679,125 @@ def fetch_article_excerpt(
                 break
 
         excerpt = " ".join(good_paras).strip()
-        if len(excerpt) >= len(fallback_summary):
-            return excerpt, imgs
-        if len(parser.meta_desc) > len(fallback_summary):
-            return parser.meta_desc, imgs
-        return fallback_summary, imgs
+        chosen_excerpt = (
+            excerpt
+            if len(excerpt) >= len(fallback_summary)
+            else (parser.meta_desc if len(parser.meta_desc) > len(fallback_summary) else fallback_summary)
+        )
+        return {
+            "title": parser.h1_title or parser.og_title,
+            "summary": parser.meta_desc or fallback_summary or chosen_excerpt[:240],
+            "excerpt": chosen_excerpt,
+            "images": imgs,
+        }
     except Exception as exc:
         logger.warning(f"[!] Không lấy được thân bài '{url}' ({exc}), dùng summary RSS.")
-        return fallback_summary, []
+        return {"title": "", "summary": fallback_summary, "excerpt": fallback_summary, "images": []}
+
+
+def fetch_article_excerpt(
+    url: str,
+    fallback_summary: str,
+    timeout: int = 10,
+    max_paragraphs: int = 3,
+    max_chars: int = 750,
+    max_images: int = 10,
+    prefer_actionable: bool = False,
+) -> tuple[str, list[str]]:
+    """Fetch leading <p> paragraphs (plus actionable/tail paragraph for huong_a) and up to max_images."""
+    details = fetch_article_details(
+        url,
+        fallback_summary=fallback_summary,
+        timeout=timeout,
+        max_paragraphs=max_paragraphs,
+        max_chars=max_chars,
+        max_images=max_images,
+        prefer_actionable=prefer_actionable,
+    )
+    return details["excerpt"], details["images"]
+
+
+def build_item_from_url(
+    url: str,
+    trend_keyword: str = "",
+    title: str = "",
+    monetization_goal: str = "",
+    product_hint: str = "",
+    summary: str = "",
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Build an enriched collector item directly from any article URL for realtime 1-click rendering."""
+    clean_url = (url or "").strip()
+    if not clean_url.startswith("http"):
+        raise ValueError(f"Link bài báo không hợp lệ: {url}")
+
+    track = "huong_a" if "affiliate" in (monetization_goal or "").lower() else "huong_b"
+    details = fetch_article_details(
+        clean_url,
+        fallback_summary=summary or title,
+        timeout=timeout,
+        prefer_actionable=(track == "huong_a"),
+    )
+    resolved_title = (title or "").strip() or details["title"] or (trend_keyword or "").strip().lstrip("#") or "Tin mới hôm nay"
+    resolved_excerpt = details["excerpt"] or summary or resolved_title
+    resolved_summary = (summary or "").strip() or details["summary"] or resolved_excerpt[:240]
+
+    candidate_imgs: list[str] = []
+    seen_keys: set[str] = set()
+    for img_url in details["images"]:
+        if not _is_candidate_article_img(img_url):
+            continue
+        k = _image_dedup_key(img_url)
+        if k not in seen_keys:
+            seen_keys.add(k)
+            candidate_imgs.append(img_url)
+
+    domain = urlparse(clean_url).netloc.lower() or "manual_url"
+    return {
+        "item_id": make_item_id("url", clean_url, resolved_title),
+        "track": track,
+        "source": domain,
+        "source_type": "google_trends" if trend_keyword else "rss",
+        "title": resolved_title,
+        "summary": resolved_summary,
+        "body_excerpt": resolved_excerpt,
+        "url": clean_url,
+        "images": candidate_imgs,
+        "published_str": datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M"),
+        "trend_keyword": (trend_keyword or "").strip(),
+        "monetization_goal": (monetization_goal or "").strip(),
+        "product_hint": (product_hint or "").strip(),
+    }
+
+
+def _enrich_one_item(item: dict, timeout: int = 10) -> dict:
+    """Fetch article body excerpt and deduplicate valid image URLs for one item."""
+    excerpt, article_imgs = fetch_article_excerpt(
+        item.get("url", ""),
+        item.get("summary", ""),
+        timeout=timeout,
+        prefer_actionable=(item.get("track") == "huong_a"),
+    )
+    item["body_excerpt"] = excerpt
+    merged: list[str] = []
+    seen_keys: set[str] = set()
+    for img_url in [*article_imgs, *item.get("images", [])]:
+        if not _is_candidate_article_img(img_url):
+            continue
+        key = _image_dedup_key(img_url)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged.append(img_url)
+        if len(merged) >= 10:
+            break
+    item["images"] = merged
+    return item
 
 
 def enrich_selected_items(items: list[dict], timeout: int = 10) -> list[dict]:
-    """Enrich ONLY selected items with 2-3 leading <p> paragraphs and up to 5 article images."""
+    """Enrich selected items with 2-3 leading <p> paragraphs and deduplicated article images."""
     for item in items:
-        excerpt, article_imgs = fetch_article_excerpt(
-            item.get("url", ""),
-            item.get("summary", ""),
-            timeout=timeout,
-            prefer_actionable=(item.get("track") == "huong_a"),
-        )
-        item["body_excerpt"] = excerpt
-        merged: list[str] = []
-        seen_keys: set[str] = set()
-        for img_url in [*article_imgs, *item.get("images", [])]:
-            if not _is_candidate_article_img(img_url):
-                continue
-            key = _image_dedup_key(img_url)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                merged.append(img_url)
-            if len(merged) >= 10:
-                break
-        item["images"] = merged
+        _enrich_one_item(item, timeout=timeout)
     return items
 
 
@@ -661,67 +827,70 @@ def _collect_track_pool(
     min_title_length: int,
     min_rss_summary_length: int,
     min_trends_summary_length: int,
+    max_age_hours: float | None = 10.0,
+    require_today_vn: bool = True,
 ) -> list[dict]:
-    """Fetch candidates across sources in round-robin order while filtering noise, blacklist, and duplicates."""
-    per_source_lists: list[list[dict]] = []
+    """Fetch candidates across sources, filter noise/blacklist/duplicates, and sort newest-first."""
+    candidates: list[dict] = []
     for src in sources:
         try:
             items = fetch_source_items(
-                src, track=track, timeout=timeout, min_title_length=min_title_length
+                src,
+                track=track,
+                timeout=timeout,
+                min_title_length=min_title_length,
+                max_age_hours=max_age_hours,
+                require_today_vn=require_today_vn,
             )
-            per_source_lists.append(items)
+            candidates.extend(items)
         except Exception as exc:
             logger.warning(f"[!] Lỗi lấy RSS '{src['name']}': {exc}")
 
-    candidates: list[dict] = []
-    max_len = max((len(lst) for lst in per_source_lists), default=0)
-    for idx in range(max_len):
-        for lst in per_source_lists:
-            if idx >= len(lst):
-                continue
-            item = lst[idx]
-            item_id = item["item_id"]
-            title_key = normalize_title_key(item["title"])
+    candidates.sort(key=lambda x: x.get("published_ts", 0.0), reverse=True)
+    filtered: list[dict] = []
+    for item in candidates:
+        item_id = item["item_id"]
+        title_key = normalize_title_key(item["title"])
 
-            if item_id in seen_ids or title_key in seen_titles:
-                continue
+        if item_id in seen_ids or title_key in seen_titles:
+            continue
 
-            min_sum_len = (
-                min_trends_summary_length
-                if item["source_type"] == "google_trends"
-                else min_rss_summary_length
+        min_sum_len = (
+            min_trends_summary_length
+            if item["source_type"] == "google_trends"
+            else min_rss_summary_length
+        )
+        if len(item["summary"]) < min_sum_len:
+            logger.info(
+                f"[SKIP-SHORT] Bỏ qua '{item['title'][:50]}' (summary={len(item['summary'])} < {min_sum_len} ký tự)"
             )
-            if len(item["summary"]) < min_sum_len:
-                logger.info(
-                    f"[SKIP-SHORT] Bỏ qua '{item['title'][:50]}' (summary={len(item['summary'])} < {min_sum_len} ký tự)"
-                )
-                continue
+            continue
 
-            if not has_vietnamese_text(item["summary"], min_markers=3):
-                logger.info(
-                    f"[SKIP-NON-VI] Bỏ qua '{item['title'][:50]}' (summary thiếu nội dung tiếng Việt)"
-                )
-                continue
+        if not has_vietnamese_text(item["summary"], min_markers=3):
+            logger.info(
+                f"[SKIP-NON-VI] Bỏ qua '{item['title'][:50]}' (summary thiếu nội dung tiếng Việt)"
+            )
+            continue
 
-            matched = find_blacklist_match(f"{item['title']} {item['summary']}", blacklist_patterns)
-            if matched:
-                logger.info(
-                    f"[BLACKLIST] Bỏ qua '{item['title'][:55]}...' (khớp từ khóa: '{matched}')"
-                )
-                continue
+        matched = find_blacklist_match(f"{item['title']} {item['summary']}", blacklist_patterns)
+        if matched:
+            logger.info(
+                f"[BLACKLIST] Bỏ qua '{item['title'][:55]}...' (khớp từ khóa: '{matched}')"
+            )
+            continue
 
-            if not is_item_available(
-                conn,
-                item_id,
-                max_retries=max_retries,
-                pending_timeout_hours=pending_timeout_hours,
-            ):
-                continue
+        if not is_item_available(
+            conn,
+            item_id,
+            max_retries=max_retries,
+            pending_timeout_hours=pending_timeout_hours,
+        ):
+            continue
 
-            seen_ids.add(item_id)
-            seen_titles.add(title_key)
-            candidates.append(item)
-    return candidates
+        seen_ids.add(item_id)
+        seen_titles.add(title_key)
+        filtered.append(item)
+    return filtered
 
 
 def _select_and_enrich(
@@ -737,25 +906,7 @@ def _select_and_enrich(
         if len(chosen) >= target_count:
             break
         if enrich_excerpt:
-            excerpt, article_imgs = fetch_article_excerpt(
-                item.get("url", ""),
-                item.get("summary", ""),
-                timeout=article_timeout,
-                prefer_actionable=(item.get("track") == "huong_a"),
-            )
-            item["body_excerpt"] = excerpt
-            merged: list[str] = []
-            seen_keys: set[str] = set()
-            for img_url in [*article_imgs, *item.get("images", [])]:
-                if not _is_candidate_article_img(img_url):
-                    continue
-                key = _image_dedup_key(img_url)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    merged.append(img_url)
-                if len(merged) >= 10:
-                    break
-            item["images"] = merged
+            _enrich_one_item(item, timeout=article_timeout)
         if len(item.get("body_excerpt", "")) < min_excerpt_length:
             logger.info(
                 f"[SKIP-THIN] Bỏ qua '{item['title'][:50]}' (excerpt={len(item.get('body_excerpt', ''))} < {min_excerpt_length} ký tự)"
@@ -771,7 +922,7 @@ def collect_batch(
     blacklist_path: Path = DEFAULT_BLACKLIST_PATH,
     enrich_excerpt: bool = True,
 ) -> list[dict]:
-    """Collect a deduplicated, blacklist-filtered batch for huong_a and huong_b without marking done."""
+    """Collect a deduplicated, blacklist-filtered, newest-first batch for huong_a and huong_b."""
     cfg = config or load_config()
     collector_cfg = cfg.get("collector", {})
     timeout = int(collector_cfg.get("request_timeout", 15))
@@ -782,6 +933,9 @@ def collect_batch(
     min_rss_summary_length = int(collector_cfg.get("min_rss_summary_length", 35))
     min_trends_summary_length = int(collector_cfg.get("min_trends_summary_length", 100))
     min_excerpt_length = int(collector_cfg.get("min_excerpt_length", 100))
+    raw_max_age = collector_cfg.get("max_age_hours", 10.0)
+    max_age_hours = float(raw_max_age) if raw_max_age is not None else None
+    require_today_vn = bool(collector_cfg.get("require_today_vn", True))
     video_count = int(cfg.get("video_count", 3))
     mix_ratio = cfg.get("mix_ratio", {"huong_a": 1, "huong_b": 2})
 
@@ -806,6 +960,8 @@ def collect_batch(
             min_title_length,
             min_rss_summary_length,
             min_trends_summary_length,
+            max_age_hours=max_age_hours,
+            require_today_vn=require_today_vn,
         )
         pool_b = _collect_track_pool(
             rss_sources.get("huong_b", []),
@@ -820,6 +976,8 @@ def collect_batch(
             min_title_length,
             min_rss_summary_length,
             min_trends_summary_length,
+            max_age_hours=max_age_hours,
+            require_today_vn=require_today_vn,
         )
     finally:
         conn.close()
@@ -836,6 +994,7 @@ def collect_batch(
     if len(selected) < video_count:
         picked_ids = {i["item_id"] for i in selected}
         leftover_pool = [i for i in (pool_a + pool_b) if i["item_id"] not in picked_ids]
+        leftover_pool.sort(key=lambda x: x.get("published_ts", 0.0), reverse=True)
         selected.extend(
             _select_and_enrich(
                 leftover_pool,
@@ -845,6 +1004,251 @@ def collect_batch(
                 min_excerpt_length,
             )
         )
+
+    return selected
+
+
+def scan_articles_for_review(
+    config: dict | None = None,
+    limit: int | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+    blacklist_path: Path = DEFAULT_BLACKLIST_PATH,
+    csv_path: Path = REVIEW_CSV_PATH,
+    cache_path: Path = SCAN_CACHE_PATH,
+) -> tuple[list[dict], Path]:
+    """Scan up to 30 today-only (UTC+7, <=10h) fresh articles newest-first, enrich in parallel, and export Excel-ready data/duyet_tin.csv."""
+    cfg = config or load_config()
+    collector_cfg = cfg.get("collector", {})
+    timeout = int(collector_cfg.get("request_timeout", 15))
+    article_timeout = min(8, int(collector_cfg.get("article_timeout", 10)))
+    max_retries = int(collector_cfg.get("max_retries_failed", 2))
+    pending_timeout_hours = float(collector_cfg.get("pending_timeout_hours", 2.0))
+    min_title_length = int(collector_cfg.get("min_title_length", 12))
+    min_rss_summary_length = int(collector_cfg.get("min_rss_summary_length", 35))
+    min_trends_summary_length = int(collector_cfg.get("min_trends_summary_length", 40))
+    min_excerpt_length = int(collector_cfg.get("min_excerpt_length", 100))
+    raw_max_age = collector_cfg.get("max_age_hours", 10.0)
+    max_age_hours = float(raw_max_age) if raw_max_age is not None else 10.0
+    require_today_vn = bool(collector_cfg.get("require_today_vn", True))
+    max_items = int(limit if limit is not None else collector_cfg.get("scan_limit", 30))
+
+    blacklist_patterns = load_blacklist(blacklist_path)
+    rss_sources = cfg.get("rss_sources", {})
+    seen_ids: set[str] = set()
+    seen_titles: set[str] = set()
+
+    conn = init_db(db_path)
+    try:
+        pool_b = _collect_track_pool(
+            rss_sources.get("huong_b", []),
+            "huong_b",
+            conn,
+            blacklist_patterns,
+            seen_ids,
+            seen_titles,
+            timeout,
+            max_retries,
+            pending_timeout_hours,
+            min_title_length,
+            min_rss_summary_length,
+            min_trends_summary_length,
+            max_age_hours=max_age_hours,
+            require_today_vn=require_today_vn,
+        )
+        pool_a = _collect_track_pool(
+            rss_sources.get("huong_a", []),
+            "huong_a",
+            conn,
+            blacklist_patterns,
+            seen_ids,
+            seen_titles,
+            timeout,
+            max_retries,
+            pending_timeout_hours,
+            min_title_length,
+            min_rss_summary_length,
+            min_trends_summary_length,
+            max_age_hours=max_age_hours,
+            require_today_vn=require_today_vn,
+        )
+    finally:
+        conn.close()
+
+    combined = sorted([*pool_b, *pool_a], key=lambda x: x.get("published_ts", 0.0), reverse=True)
+    probe_slice = combined[: min(len(combined), max(max_items + 15, int(max_items * 1.4)))]
+
+    with ThreadPoolExecutor(max_workers=3) as pool_exec:
+        enriched = list(pool_exec.map(lambda it: _enrich_one_item(it, timeout=article_timeout), probe_slice))
+
+    valid_items = [it for it in enriched if len(it.get("body_excerpt", "")) >= min_excerpt_length][:max_items]
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        for it in valid_items:
+            raw_sum = re.sub(r"\s+", " ", it.get("body_excerpt") or it.get("summary") or "").strip()
+            short_sum = f"{raw_sum[:237]}..." if len(raw_sum) > 240 else raw_sum
+            writer.writerow(
+                {
+                    "Chon": "",
+                    "Ma_bai": it["item_id"],
+                    "Huong": it["track"],
+                    "Nguon": it["source"],
+                    "Thoi_gian": it.get("published_str", ""),
+                    "So_anh": len(it.get("images", [])),
+                    "Tieu_de": it["title"],
+                    "Tom_tat": short_sum,
+                    "Link": it.get("url", ""),
+                }
+            )
+
+    cache_map = {it["item_id"]: it for it in valid_items}
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(cache_map, ensure_ascii=False, indent=2), encoding="utf-8")
+    return valid_items, csv_path
+
+
+def load_selected_review_items(
+    csv_path: Path = REVIEW_CSV_PATH,
+    cache_path: Path = SCAN_CACHE_PATH,
+    config: dict | None = None,
+) -> list[dict]:
+    """Load rows marked with 'x' in Chon column from data/duyet_tin.csv for selective rendering."""
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            f"Chưa có file duyệt tin {csv_path}. Hãy chạy 'python auto_shorts.py --scan' trước."
+        )
+
+    cfg = config or load_config()
+    article_timeout = int(cfg.get("collector", {}).get("article_timeout", 10))
+    cache: dict[str, dict] = {}
+    if cache_path.exists():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except Exception as exc:
+            logger.warning(f"[!] Không đọc được scan_cache.json ({exc}), sẽ tải trực tiếp từ link.")
+
+    selected: list[dict] = []
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            mark = (row.get("Chon") or "").strip().lower()
+            if mark not in ("x", "v", "1", "yes", "true", "chon"):
+                continue
+
+            item_id = (row.get("Ma_bai") or "").strip()
+            link = (row.get("Link") or "").strip()
+            title = (row.get("Tieu_de") or "").strip()
+            source = (row.get("Nguon") or "manual_csv").strip()
+            track = (row.get("Huong") or "huong_b").strip()
+            if track not in ("huong_a", "huong_b"):
+                track = "huong_b"
+            if not item_id:
+                item_id = make_item_id("rss", link, title)
+
+            if item_id in cache:
+                item = dict(cache[item_id])
+                item["track"] = track
+                if title:
+                    item["title"] = title
+                if link:
+                    item["url"] = link
+            else:
+                summary = (row.get("Tom_tat") or title).strip()
+                item = {
+                    "item_id": item_id,
+                    "track": track,
+                    "source": source,
+                    "source_type": "google_trends" if "trends" in source else "rss",
+                    "title": title,
+                    "summary": summary,
+                    "body_excerpt": summary,
+                    "url": link,
+                    "images": [],
+                    "published_str": (row.get("Thoi_gian") or row.get("Gio_dang") or "").strip(),
+                }
+                _enrich_one_item(item, timeout=article_timeout)
+
+            if not item.get("images") and item.get("url"):
+                _enrich_one_item(item, timeout=article_timeout)
+            selected.append(item)
+
+    return selected
+
+
+_NON_ARTICLE_URL_PARTS = (
+    "tiktok.com/tag/",
+    "ads.tiktok.com/business/creativecenter/hashtag",
+    "trends.google.com/trending/rss",
+)
+
+
+def _is_valid_article_source_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    low = url.lower()
+    return not any(bad in low for bad in _NON_ARTICLE_URL_PARTS)
+
+
+def load_selected_trends_items(
+    csv_path: Path = TRENDS_TODAY_CSV_PATH,
+    config: dict | None = None,
+) -> list[dict]:
+    """Load rows marked 'x'/'X'/'1' from data/trends_today.csv with valid article URLs and enrich via collector."""
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            f"Chưa có file xu hướng {csv_path}. Hãy chạy 'python trend_radar.py' trước."
+        )
+
+    cfg = config or load_config()
+    article_timeout = int(cfg.get("collector", {}).get("article_timeout", 10))
+    selected: list[dict] = []
+
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            mark = (row.get("Chon") or "").strip().lower()
+            if mark not in ("x", "1"):
+                continue
+
+            trend_keyword = (row.get("Chu_de_xu_huong") or "").strip()
+            link = (row.get("Link_nguon") or "").strip()
+            if not _is_valid_article_source_url(link):
+                logger.warning(
+                    f"[!] Bỏ qua xu hướng '{trend_keyword}' vì Link_nguon chưa phải link bài báo hợp lệ ({link})."
+                )
+                continue
+
+            raw_title = (row.get("Tieu_de_bai_bao") or "").strip()
+            title = raw_title or trend_keyword.lstrip("#")
+            source = (row.get("Nguon") or "google_trends_vn").strip()
+            goal = (row.get("Muc_tieu") or "").strip()
+            product_hint = (row.get("Goi_y_san_pham") or "").strip()
+            track = "huong_a" if "affiliate" in goal.lower() else "huong_b"
+
+            item = {
+                "item_id": make_item_id("trends_today", link, title or trend_keyword),
+                "track": track,
+                "source": source,
+                "source_type": "google_trends" if "trends" in source.lower() else "rss",
+                "title": title,
+                "summary": title,
+                "body_excerpt": "",
+                "url": link,
+                "images": [],
+                "published_str": (row.get("Gio_dang") or "").strip(),
+                "trend_keyword": trend_keyword,
+                "monetization_goal": goal,
+                "product_hint": product_hint,
+            }
+            _enrich_one_item(item, timeout=article_timeout)
+            if not item.get("summary") and item.get("body_excerpt"):
+                item["summary"] = item["body_excerpt"][:240]
+            selected.append(item)
 
     return selected
 

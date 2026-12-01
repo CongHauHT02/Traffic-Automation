@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
+import os
 import random
 import re
 import shutil
 import subprocess
 import time
 import unicodedata
+import wave
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote_plus
 
 import edge_tts
 import requests
@@ -24,11 +29,50 @@ FONTS_DIR = BASE_DIR / "assets" / "fonts"
 BG_DIR = BASE_DIR / "backgrounds"
 MUSIC_DIR = BASE_DIR / "music"
 OUT_DIR = BASE_DIR / "output"
+SECRETS_PATH = BASE_DIR / "config" / "tts_secrets.json"
+CLONE_SAMPLE_PATH = BASE_DIR / "assets" / "voice_sample.wav"
+CLONE_TEXT_PATH = BASE_DIR / "assets" / "voice_sample.txt"
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoShortsVN/1.0"}
+# Natural female voice audio chain: gentle leveling compressor only (no bass EQ or asetrate pitch shift)
+_SOFT_COMP_AF = "acompressor=threshold=-18dB:ratio=2.5:attack=5:release=60"
+
+
+def _is_male_voice_id(voice_name: str) -> bool:
+    return "namminh" in (voice_name or "").lower()
+
+HEADERS = {"User-Agent": "AutoShortsVN/1.0 (https://github.com/CongHauHT02/Traffic-Automation)"}
 AUDIO_EXTS = ("*.mp3", "*.wav", "*.m4a", "*.aac", "*.ogg")
 
 logger = get_logger("video_builder")
+
+
+def _resolve_runtime_keys(cfg: dict | None = None) -> dict[str, str]:
+    """Resolve optional TTS/stock API keys cleanly from env vars, gitignored config/tts_secrets.json, and config.json."""
+    config = cfg or {}
+    tts_cfg = config.get("tts_provider", {}) if isinstance(config.get("tts_provider"), dict) else {}
+    video_cfg = config.get("video", {}) if isinstance(config.get("video"), dict) else {}
+
+    secrets: dict = {}
+    if SECRETS_PATH.exists():
+        try:
+            loaded = json.loads(SECRETS_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                secrets = loaded
+        except Exception as exc:
+            logger.warning(f"  [!] Không đọc được {SECRETS_PATH.name}: {exc}")
+
+    def pick(env_name: str, secret_key: str, cfg_val: str = "") -> str:
+        return (os.environ.get(env_name) or str(secrets.get(secret_key, "")) or str(cfg_val or "")).strip()
+
+    return {
+        "preferred_tts": (os.environ.get("TTS_PREFERRED") or str(secrets.get("preferred", "")) or str(tts_cfg.get("preferred", "auto"))).strip().lower(),
+        "fpt_api_key": pick("FPT_API_KEY", "fpt_api_key", tts_cfg.get("fpt_api_key", "")),
+        "fpt_voice": pick("FPT_TTS_VOICE", "fpt_voice", tts_cfg.get("fpt_voice", "banmai")) or "banmai",
+        "viettel_token": pick("VIETTEL_TTS_TOKEN", "viettel_token", tts_cfg.get("viettel_token", "")),
+        "viettel_voice": pick("VIETTEL_TTS_VOICE", "viettel_voice", tts_cfg.get("viettel_voice", "hn-quynhanh")) or "hn-quynhanh",
+        "pexels_api_key": pick("PEXELS_API_KEY", "pexels_api_key", video_cfg.get("pexels_api_key", "")),
+        "pixabay_api_key": pick("PIXABAY_API_KEY", "pixabay_api_key", video_cfg.get("pixabay_api_key", "")),
+    }
 
 
 def slugify_vi(text: str, max_len: int = 45) -> str:
@@ -151,7 +195,10 @@ def _split_clauses_to_balanced_chunks(text: str, max_words: int = 4) -> list[lis
     raw_clauses = re.split(r"(?<!\d)[.!?,;:](?!\d)\s*|[\(\)\n]+|\s+[-–—]+\s+", text or "")
     chunks: list[list[str]] = []
     for clause in raw_clauses:
-        words = [re.sub(r"^[^\w]+|[^\w]+$", "", w) for w in clause.split()]
+        words = [
+            re.sub(r"^[^\w]+|[^\w%]+$", "", w) if w != "%" else ""
+            for w in clause.split()
+        ]
         words = [w for w in words if w]
         if not words:
             continue
@@ -227,16 +274,11 @@ def _align_chunks_to_events(
     events: list[dict],
     voice_dur: float,
     max_words: int = 4,
+    subtitle_text: str = "",
 ) -> list[dict]:
     """Build clause-respecting 2-4 word cues aligned to WordBoundary or SentenceBoundary timestamps."""
-    chunks = _split_clauses_to_balanced_chunks(tts_text, max_words=max_words)
-    if not chunks:
-        return []
-
-    flat_words = [w for ch in chunks for w in ch]
-
-    wb_tokens: list[tuple[str, float, float]] = []
     sb_events: list[dict] = []
+    wb_tokens: list[tuple[str, float, float]] = []
     for ev in events:
         txt = (ev.get("text") or "").strip()
         if not txt:
@@ -246,6 +288,37 @@ def _align_chunks_to_events(
             wb_tokens.append((_norm_token(ev_words[0]), ev["start"], max(ev["end"], ev["start"] + 0.06)))
         else:
             sb_events.append(ev)
+
+    clean_sub = re.sub(r"\s+", " ", re.sub(r"[\"'‘’“”<>]", "", subtitle_text or "")).strip()
+    if clean_sub and sb_events:
+        sub_sentences = _split_sentences_clean(clean_sub)
+        if len(sub_sentences) == len(sb_events):
+            cues_sub: list[dict] = []
+            for disp_sent, ev in zip(sub_sentences, sb_events):
+                sent_chunks = _split_clauses_to_balanced_chunks(disp_sent, max_words=max_words)
+                flat_sent = [w for ch in sent_chunks for w in ch]
+                if not flat_sent:
+                    continue
+                span_timings = _distribute_words_in_span(
+                    flat_sent,
+                    ev["start"],
+                    max(ev["end"], ev["start"] + 0.2),
+                )
+                cur = 0
+                for ch in sent_chunks:
+                    k = len(ch)
+                    ch_start = span_timings[cur][0]
+                    ch_end = max(span_timings[cur + k - 1][1], ch_start + 0.18)
+                    cues_sub.append({"start": ch_start, "end": ch_end, "text": " ".join(ch)})
+                    cur += k
+            if cues_sub:
+                return cues_sub
+
+    chunks = _split_clauses_to_balanced_chunks(tts_text, max_words=max_words)
+    if not chunks:
+        return []
+
+    flat_words = [w for ch in chunks for w in ch]
 
     anchors: list[tuple[float, float] | None] = [None] * len(flat_words)
     if len(wb_tokens) >= max(3, int(len(flat_words) * 0.4)):
@@ -332,8 +405,9 @@ def build_ass_subtitles(
     banner_font_size: int = 46,
     font_name: str = "Be Vietnam Pro ExtraBold",
     words_per_line: int = 4,
+    subtitle_text: str = "",
 ) -> None:
-    """Write ASS with TopHook header box (y~265-420) and clause-clean centered subtitles (MarginL=90, MarginR=90, MarginV=380)."""
+    """Write ASS with TopHook header box (MarginV=195) and clause-clean centered subtitles (MarginL=90, MarginR=90, MarginV=330)."""
     # Style TopHook: BorderStyle=3 uses OutlineColour as background box color (&H101818B8 = rich crimson badge)
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -343,13 +417,13 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},62,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,5,2,2,90,90,380,1
-Style: TopHook,{font_name},{banner_font_size},&H00FFFFFF,&H00FFFFFF,&H101818B8,&H80000000,0,0,0,0,100,100,0,0,3,16,0,8,90,90,265,1
+Style: Default,{font_name},62,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,5,2,2,90,90,330,1
+Style: TopHook,{font_name},{banner_font_size},&H00FFFFFF,&H00FFFFFF,&H101818B8,&H80000000,0,0,0,0,100,100,0,0,3,16,0,8,90,90,195,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    cues = _align_chunks_to_events(tts_text, events, voice_dur, max_words=words_per_line)
+    cues = _align_chunks_to_events(tts_text, events, voice_dur, max_words=words_per_line, subtitle_text=subtitle_text)
 
     lines: list[str] = []
     if banner_title.strip():
@@ -377,94 +451,542 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text(header + "\n".join(lines), encoding="utf-8-sig")
 
 
-def _synthesize_with_gtts_fallback(safe_text: str, audio_path: Path, tempo: float = 1.18) -> list[dict]:
-    """Zero-cost fallback TTS via gTTS split per sentence with silence trim and exact SentenceBoundary events."""
-    from gtts import gTTS
-
+def _split_sentences_clean(safe_text: str) -> list[str]:
     sentences = [s.strip() for s in re.split(r"(?<!\d)(?<=[.!?])\s+", safe_text) if s.strip()]
-    if not sentences:
-        sentences = [safe_text]
+    return sentences or ([safe_text] if safe_text else [])
 
-    work_dir = audio_path.parent
-    part_wavs: list[Path] = []
+
+def _resolve_cta_start_index(sentences: list[str], cta_text: str = "") -> int | None:
+    """Return sentence index where CTA starts so extra pause precedes CTA without splitting multi-sentence CTAs."""
+    if len(sentences) < 2:
+        return None
+    if cta_text:
+        clean_cta = re.sub(r"[\"'‘’“”<>]", "", cta_text)
+        cta_sents = _split_sentences_clean(re.sub(r"\s+", " ", clean_cta).strip())
+        if 1 <= len(cta_sents) < len(sentences):
+            return len(sentences) - len(cta_sents)
+    return len(sentences) - 1
+
+
+def _trim_wav_silence(
+    src_path: Path,
+    dst_wav: Path,
+    tempo: float = 1.0,
+    review_pitch_tempo: bool = False,
+) -> None:
+    """Normalize voice snippet to trimmed 48kHz mono WAV preserving natural vocal pitch."""
+    filters: list[str] = []
+    if abs(tempo - 1.0) > 0.01:
+        filters.append(f"atempo={tempo:.2f}")
+    filters.extend(
+        [
+            "silenceremove=start_periods=1:start_threshold=-45dB:detection=peak",
+            "areverse,silenceremove=start_periods=1:start_threshold=-45dB:detection=peak,areverse",
+        ]
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src_path),
+            "-af",
+            ",".join(filters),
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            str(dst_wav),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+
+
+def _stitch_sentence_wavs_with_pauses(
+    part_wavs: list[Path],
+    sentences: list[str],
+    audio_path: Path,
+    cta_start_idx: int | None,
+    sentence_pause_sec: float = 0.28,
+    cta_pause_sec: float = 0.45,
+    post_af: str = _SOFT_COMP_AF,
+) -> list[dict]:
+    """Concatenate per-sentence WAVs with exact pauses and studio compression/EQ filter."""
     sentence_events: list[dict] = []
-    pause_sec = 0.18
+    input_args: list[str] = []
+    concat_labels: list[str] = []
     cursor = 0.0
+    in_idx = 0
 
+    for idx, (wav, sent) in enumerate(zip(part_wavs, sentences)):
+        s_dur = get_media_duration(wav)
+        sentence_events.append({"start": cursor, "end": cursor + s_dur, "text": sent})
+        input_args.extend(["-i", str(wav)])
+        concat_labels.append(f"[{in_idx}:a]")
+        in_idx += 1
+
+        if idx < len(part_wavs) - 1:
+            pause_sec = cta_pause_sec if (cta_start_idx is not None and idx + 1 == cta_start_idx) else sentence_pause_sec
+            if pause_sec > 0.01:
+                input_args.extend(["-f", "lavfi", "-t", f"{pause_sec:.2f}", "-i", "anullsrc=r=48000:cl=mono"])
+                concat_labels.append(f"[{in_idx}:a]")
+                in_idx += 1
+            cursor += s_dur + pause_sec
+
+    if post_af:
+        filter_graph = f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1[aconc];[aconc]{post_af}[aout]"
+    else:
+        filter_graph = f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1[aout]"
+
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            *input_args,
+            "-filter_complex",
+            filter_graph,
+            "-map",
+            "[aout]",
+            "-ar",
+            "48000",
+            "-b:a",
+            "192k",
+            str(audio_path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=45,
+    )
+    return sentence_events
+
+
+def _apply_full_clip_review_fx(
+    raw_audio: Path,
+    out_mp3: Path,
+    raw_events: list[dict],
+    apply_pitch_tempo: bool = False,
+    post_af: str = _SOFT_COMP_AF,
+) -> list[dict]:
+    """Fallback gentle compression processor for unsplit audio tracks preserving natural pitch."""
+    if not post_af:
+        shutil.move(str(raw_audio), str(out_mp3))
+        return raw_events
+
+    old_dur = get_media_duration(raw_audio)
+    filters: list[str] = [post_af]
+
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_audio),
+            "-af",
+            ",".join(filters),
+            "-ar",
+            "48000",
+            "-b:a",
+            "192k",
+            str(out_mp3),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=45,
+    )
+    raw_audio.unlink(missing_ok=True)
+    new_dur = get_media_duration(out_mp3)
+    ratio = (new_dur / old_dur) if old_dur > 0.1 else 1.0
+    return [
+        {**ev, "start": ev["start"] * ratio, "end": ev["end"] * ratio}
+        for ev in raw_events
+    ]
+
+
+def _detect_internal_silences(audio_path: Path, min_dur: float = 0.14) -> list[tuple[float, float]]:
+    """Return (start, end) silence intervals detected inside an audio file."""
     try:
-        for idx, sent in enumerate(sentences):
-            raw_mp3 = work_dir / f"gtts_raw_{idx}.mp3"
-            part_wav = work_dir / f"gtts_part_{idx}.wav"
-            gTTS(text=sent, lang="vi", slow=False).save(str(raw_mp3))
-            # Speed up slightly & trim leading/trailing silence so subtitle timing matches exact speech
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-i",
+                str(audio_path),
+                "-af",
+                f"silencedetect=noise=-38dB:d={min_dur:.2f}",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", proc.stderr or "")]
+        ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", proc.stderr or "")]
+        return list(zip(starts, ends))
+    except Exception:
+        return []
+
+
+def _find_sentence_cut_points(
+    raw_mp3: Path,
+    raw_events: list[dict],
+    sentences: list[str],
+    voice_dur: float,
+) -> list[float] | None:
+    """Locate exactly len(sentences)-1 split timestamps between sentences from boundaries or silence."""
+    needed = len(sentences) - 1
+    if needed <= 0:
+        return []
+
+    cuts: list[float] = []
+    if len(raw_events) == len(sentences):
+        cuts = [
+            (raw_events[i]["end"] + raw_events[i + 1]["start"]) / 2.0
+            for i in range(needed)
+        ]
+    else:
+        sent_word_counts = [len(re.findall(r"\w+", s)) for s in sentences]
+        total_w = sum(sent_word_counts)
+        if total_w > 0 and len(raw_events) >= total_w and abs(len(raw_events) - total_w) <= max(2, len(sentences)):
+            cursor = 0
+            for idx in range(needed):
+                cursor += sent_word_counts[idx]
+                left_ev = raw_events[min(cursor - 1, len(raw_events) - 1)]
+                right_ev = raw_events[min(cursor, len(raw_events) - 1)]
+                cuts.append((left_ev["end"] + right_ev["start"]) / 2.0)
+
+    if len(cuts) != needed:
+        # Real edge-tts periods produce ~0.75-1.0s silences whereas commas are ~0.2-0.4s; prefer true sentence breaks >= 0.50s
+        long_silences = [
+            (s, e)
+            for s, e in _detect_internal_silences(raw_mp3, min_dur=0.50)
+            if s > 0.25 and e < voice_dur - 0.15
+        ]
+        if len(long_silences) == needed:
+            cuts = [(s + e) / 2.0 for s, e in long_silences]
+        elif len(long_silences) > needed:
+            picked = sorted(
+                sorted(long_silences, key=lambda x: x[1] - x[0], reverse=True)[:needed],
+                key=lambda x: x[0],
+            )
+            cuts = [(s + e) / 2.0 for s, e in picked]
+        else:
+            silences = [
+                (s, e)
+                for s, e in _detect_internal_silences(raw_mp3, min_dur=0.14)
+                if s > 0.20 and e < voice_dur - 0.15
+            ]
+            if len(silences) == needed:
+                cuts = [(s + e) / 2.0 for s, e in silences]
+
+    if len(cuts) == needed and all(0.1 < cuts[i] < voice_dur - 0.1 for i in range(needed)):
+        if all(cuts[i] < cuts[i + 1] - 0.15 for i in range(needed - 1)):
+            return cuts
+    return None
+
+
+def _expand_edge_audio_pauses(
+    raw_mp3: Path,
+    raw_events: list[dict],
+    sentences: list[str],
+    out_mp3: Path,
+    cta_start_idx: int | None,
+    sentence_pause_sec: float,
+    cta_pause_sec: float,
+    review_studio_filter: bool = False,
+    is_male_voice: bool = False,
+) -> list[dict]:
+    """Re-space edge-tts audio with 0.28s/0.45s pauses; keep natural pitch + gentle compressor without bass shift."""
+    apply_male_fx = False
+    post_af = _SOFT_COMP_AF
+    voice_dur = get_media_duration(raw_mp3)
+    cuts = _find_sentence_cut_points(raw_mp3, raw_events, sentences, voice_dur)
+    if not cuts:
+        return _apply_full_clip_review_fx(
+            raw_mp3,
+            out_mp3,
+            raw_events,
+            apply_pitch_tempo=apply_male_fx,
+            post_af=post_af,
+        )
+
+    bounds = [0.0, *cuts, voice_dur]
+    work_dir = out_mp3.parent
+    part_wavs: list[Path] = []
+    try:
+        for idx in range(len(sentences)):
+            slice_wav = work_dir / f"edge_slice_{idx}.wav"
+            trimmed_wav = work_dir / f"edge_part_{idx}.wav"
             subprocess.run(
                 [
                     "ffmpeg",
                     "-y",
                     "-i",
                     str(raw_mp3),
-                    "-af",
-                    (
-                        f"atempo={tempo:.2f},"
-                        "silenceremove=start_periods=1:start_threshold=-45dB:detection=peak,"
-                        "areverse,silenceremove=start_periods=1:start_threshold=-45dB:detection=peak,areverse"
-                    ),
+                    "-ss",
+                    f"{bounds[idx]:.3f}",
+                    "-to",
+                    f"{bounds[idx + 1]:.3f}",
                     "-ar",
                     "48000",
                     "-ac",
                     "1",
-                    str(part_wav),
+                    str(slice_wav),
                 ],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=30,
+                timeout=20,
             )
-            raw_mp3.unlink(missing_ok=True)
-            s_dur = get_media_duration(part_wav)
-            part_wavs.append(part_wav)
-            sentence_events.append({"start": cursor, "end": cursor + s_dur, "text": sent})
-            cursor += s_dur + (pause_sec if idx < len(sentences) - 1 else 0.0)
-
-        # Concatenate trimmed sentence clips with clean 0.18s pauses
-        input_args: list[str] = []
-        filter_parts: list[str] = []
-        concat_labels: list[str] = []
-        in_idx = 0
-        for idx, wav in enumerate(part_wavs):
-            input_args.extend(["-i", str(wav)])
-            concat_labels.append(f"[{in_idx}:a]")
-            in_idx += 1
-            if idx < len(part_wavs) - 1:
-                input_args.extend(["-f", "lavfi", "-t", f"{pause_sec:.2f}", "-i", "anullsrc=r=48000:cl=mono"])
-                concat_labels.append(f"[{in_idx}:a]")
-                in_idx += 1
-
-        filter_parts.append(f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1[aout]")
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                *input_args,
-                "-filter_complex",
-                ";".join(filter_parts),
-                "-map",
-                "[aout]",
-                "-ar",
-                "48000",
-                "-b:a",
-                "192k",
-                str(audio_path),
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=45,
+            _trim_wav_silence(
+                slice_wav,
+                trimmed_wav,
+                tempo=1.0,
+                review_pitch_tempo=apply_male_fx,
+            )
+            slice_wav.unlink(missing_ok=True)
+            part_wavs.append(trimmed_wav)
+        events = _stitch_sentence_wavs_with_pauses(
+            part_wavs,
+            sentences,
+            out_mp3,
+            cta_start_idx=cta_start_idx,
+            sentence_pause_sec=sentence_pause_sec,
+            cta_pause_sec=cta_pause_sec,
+            post_af=post_af,
         )
-        return sentence_events
+        raw_mp3.unlink(missing_ok=True)
+        return events
+    except Exception as exc:
+        logger.warning(f"  [!] Không tách được khoảng nghỉ edge-tts ({exc}), dùng xử lý nguyên đoạn.")
+        if raw_mp3.exists():
+            return _apply_full_clip_review_fx(
+                raw_mp3,
+                out_mp3,
+                raw_events,
+                apply_pitch_tempo=apply_male_fx,
+                post_af=post_af,
+            )
+        return raw_events
     finally:
-        for wav in part_wavs:
-            wav.unlink(missing_ok=True)
+        for w in part_wavs:
+            w.unlink(missing_ok=True)
+
+
+_VIENEU_CACHE: dict[str, object] = {}
+
+
+@lru_cache(maxsize=1)
+def _has_gpu_for_voice_clone() -> bool:
+    """Detect CUDA GPU availability (via NVENC probe or nvidia-smi) without requiring PyTorch."""
+    try:
+        enc_name, _ = detect_video_encoder()
+        if enc_name == "h264_nvenc":
+            return True
+    except Exception:
+        pass
+    if shutil.which("nvidia-smi"):
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", "-L"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _synthesize_voice_clone(
+    safe_text: str,
+    audio_path: Path,
+    sample_path: Path,
+    sample_text: str = "",
+    cta_start_idx: int | None = None,
+    sentence_pause_sec: float = 0.28,
+    cta_pause_sec: float = 0.45,
+) -> list[dict]:
+    """Optional GPU zero-shot voice cloning from assets/voice_sample.wav using VieNeu-TTS or F5-TTS CLI."""
+    sentences = _split_sentences_clean(safe_text)
+    work_dir = audio_path.parent
+    part_wavs: list[Path] = []
+    ref_text = (sample_text or "").strip()
+    if not ref_text and CLONE_TEXT_PATH.exists():
+        try:
+            ref_text = CLONE_TEXT_PATH.read_text(encoding="utf-8").strip()
+        except Exception:
+            ref_text = ""
+
+    try:
+        try:
+            from vieneu import Vieneu  # type: ignore
+
+            if "default" not in _VIENEU_CACHE:
+                _VIENEU_CACHE["default"] = Vieneu()
+            tts = _VIENEU_CACHE["default"]
+            for idx, sent in enumerate(sentences):
+                raw_wav = work_dir / f"clone_raw_{idx}.wav"
+                part_wav = work_dir / f"clone_part_{idx}.wav"
+                audio_arr = tts.infer(text=sent, ref_audio=str(sample_path), denoise=True)
+                tts.save(audio_arr, str(raw_wav))
+                _trim_wav_silence(raw_wav, part_wav, tempo=1.0, review_pitch_tempo=False)
+                raw_wav.unlink(missing_ok=True)
+                part_wavs.append(part_wav)
+
+            return _stitch_sentence_wavs_with_pauses(
+                part_wavs,
+                sentences,
+                audio_path,
+                cta_start_idx=cta_start_idx,
+                sentence_pause_sec=sentence_pause_sec,
+                cta_pause_sec=cta_pause_sec,
+                post_af="",
+            )
+        except ImportError:
+            pass
+
+        f5_cli = shutil.which("f5-tts_infer-cli")
+        if f5_cli:
+            for idx, sent in enumerate(sentences):
+                out_sub = work_dir / f"f5_out_{idx}"
+                out_sub.mkdir(parents=True, exist_ok=True)
+                raw_wav = out_sub / "infer_cli_out.wav"
+                part_wav = work_dir / f"clone_part_{idx}.wav"
+                cmd = [
+                    f5_cli,
+                    "--ref_audio",
+                    str(sample_path),
+                    "--gen_text",
+                    sent,
+                    "--output_dir",
+                    str(out_sub),
+                    "--output_file",
+                    raw_wav.name,
+                ]
+                if ref_text:
+                    cmd.extend(["--ref_text", ref_text])
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+                if not raw_wav.exists():
+                    wavs = sorted(out_sub.glob("*.wav"))
+                    if not wavs:
+                        raise RuntimeError("f5-tts_infer-cli không xuất file WAV.")
+                    raw_wav = wavs[0]
+                _trim_wav_silence(raw_wav, part_wav, tempo=1.0, review_pitch_tempo=False)
+                shutil.rmtree(out_sub, ignore_errors=True)
+                part_wavs.append(part_wav)
+
+            return _stitch_sentence_wavs_with_pauses(
+                part_wavs,
+                sentences,
+                audio_path,
+                cta_start_idx=cta_start_idx,
+                sentence_pause_sec=sentence_pause_sec,
+                cta_pause_sec=cta_pause_sec,
+                post_af="",
+            )
+
+        raise RuntimeError("Chưa cài thư viện VieNeu-TTS ('vieneu') hoặc 'f5-tts_infer-cli'.")
+    finally:
+        for w in part_wavs:
+            w.unlink(missing_ok=True)
+
+
+def _build_sentence_events_from_audio(audio_path: Path, safe_text: str) -> list[dict]:
+    """Derive SentenceBoundary timings for pre-synthesized audio via ffmpeg silencedetect with proportional fallback."""
+    voice_dur = get_media_duration(audio_path)
+    sentences = _split_sentences_clean(safe_text)
+    if not sentences:
+        return []
+
+    speech_end = max(0.25, voice_dur - 0.12)
+    spans: list[tuple[float, float]] = []
+    starts_ends = _detect_internal_silences(audio_path, min_dur=0.16)
+    cursor = 0.0
+    for s_pos, e_pos in starts_ends:
+        if s_pos > cursor + 0.20 and s_pos < speech_end - 0.15:
+            spans.append((cursor, s_pos))
+            cursor = max(cursor, e_pos)
+    if speech_end > cursor + 0.15:
+        spans.append((cursor, speech_end))
+
+    if len(spans) == len(sentences):
+        return [
+            {"start": st, "end": en, "text": sent}
+            for sent, (st, en) in zip(sentences, spans)
+        ]
+
+    # Proportional distribution across spoken span when detected silences don't match sentence count
+    weights = [max(1, len(s)) for s in sentences]
+    total_w = sum(weights)
+    cursor = 0.0
+    events: list[dict] = []
+    for sent, w in zip(sentences, weights):
+        dur = speech_end * (w / total_w)
+        events.append({"start": cursor, "end": cursor + dur, "text": sent})
+        cursor += dur
+    return events
+
+
+def _synthesize_fpt_ai(safe_text: str, audio_path: Path, api_key: str, voice: str = "banmai") -> list[dict]:
+    """Optional FPT.AI v5 free-tier Vietnamese TTS provider (used only when fpt_api_key is configured)."""
+    resp = requests.post(
+        "https://api.fpt.ai/hmi/tts/v5",
+        headers={"api-key": api_key, "voice": voice, "speed": "0"},
+        data=safe_text.encode("utf-8"),
+        timeout=15,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    audio_url = (payload.get("async") or "").strip()
+    if not audio_url:
+        raise RuntimeError(f"FPT.AI không trả link audio: {payload}")
+
+    for _ in range(14):
+        time.sleep(0.8)
+        dl = requests.get(audio_url, timeout=15)
+        ctype = (dl.headers.get("content-type") or "").lower()
+        if dl.status_code == 200 and len(dl.content) > 1000 and "json" not in ctype:
+            audio_path.write_bytes(dl.content)
+            return _build_sentence_events_from_audio(audio_path, safe_text)
+    raise RuntimeError("FPT.AI timeout khi chờ file audio async.")
+
+
+def _synthesize_viettel_ai(
+    safe_text: str,
+    audio_path: Path,
+    token: str,
+    voice: str = "hn-quynhanh",
+) -> list[dict]:
+    """Optional Viettel AI free-tier Vietnamese TTS provider (used only when viettel_token is configured)."""
+    resp = requests.post(
+        "https://viettelai.vn/tts/speech_synthesis",
+        headers={"accept": "*/*", "Content-Type": "application/json"},
+        json={
+            "text": safe_text,
+            "voice": voice,
+            "speed": 1.0,
+            "tts_return_option": 3,
+            "token": token,
+            "without_filter": False,
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if "application/json" in ctype or len(resp.content) <= 1000:
+        raise RuntimeError(f"Viettel AI trả lỗi hoặc audio rỗng ({resp.text[:160]})")
+    audio_path.write_bytes(resp.content)
+    return _build_sentence_events_from_audio(audio_path, safe_text)
 
 
 _EDGE_TTS_CIRCUIT_OPEN = False
@@ -485,25 +1007,104 @@ async def generate_voice_and_ass(
     banner_title: str = "",
     banner_font_size: int = 46,
     font_name: str = "Be Vietnam Pro ExtraBold",
+    cfg: dict | None = None,
+    cta_text: str = "",
+    sentence_pause_sec: float = 0.28,
+    cta_pause_sec: float = 0.45,
+    review_studio_filter: bool | None = None,
+    subtitle_text: str = "",
 ) -> float:
-    """Synthesize Vietnamese voice MP3 and clause-aligned .ass subtitles via edge-tts (3-attempt circuit breaker) with synced gTTS fallback."""
+    """Synthesize natural Vietnamese voice cleanly: (1) GPU VieNeu/F5 clone -> (2) Viettel/FPT free API -> (3) edge-tts. Fails cleanly instead of using robotic fallbacks."""
     global _EDGE_TTS_CIRCUIT_OPEN
+
+    config = cfg or {}
+    voice_cfg = config.get("voice", {}) if isinstance(config.get("voice"), dict) else {}
+    use_review_fx = False if review_studio_filter is None else bool(review_studio_filter) and False
 
     safe_text = re.sub(r"[\"'‘’“”<>]", "", tts_text or "")
     safe_text = re.sub(r"\s+", " ", safe_text).strip()
+    sentences = _split_sentences_clean(safe_text)
+    cta_start_idx = _resolve_cta_start_index(sentences, cta_text=cta_text)
 
-    alt_voice = "vi-VN-HoaiMyNeural" if voice == "vi-VN-NamMinhNeural" else "vi-VN-NamMinhNeural"
+    alt_voice = "vi-VN-HoaiMyNeural"
     events: list[dict] = []
+    synthesized = False
 
-    if _EDGE_TTS_CIRCUIT_OPEN:
-        logger.warning("  [*] edge-tts đã tạm tắt cho batch này (circuit breaker) -> dùng thẳng gTTS 0đ.")
-        events = _synthesize_with_gtts_fallback(safe_text, audio_path, tempo=1.18)
-    else:
+    # Optional GPU Voice Cloning via assets/voice_sample.wav (VieNeu-TTS / F5-TTS Vietnamese)
+    raw_clone_rel = str(voice_cfg.get("clone_sample_path", "assets/voice_sample.wav") or "assets/voice_sample.wav")
+    clone_sample = Path(raw_clone_rel)
+    if not clone_sample.is_absolute():
+        clone_sample = BASE_DIR / clone_sample
+    clone_require_gpu = bool(voice_cfg.get("clone_require_gpu", True))
+    if clone_sample.exists() and clone_sample.stat().st_size > 10_000:
+        if not clone_require_gpu or _has_gpu_for_voice_clone():
+            try:
+                events = _synthesize_voice_clone(
+                    safe_text,
+                    audio_path,
+                    sample_path=clone_sample,
+                    sample_text=str(voice_cfg.get("clone_sample_text", "") or ""),
+                    cta_start_idx=cta_start_idx,
+                    sentence_pause_sec=sentence_pause_sec,
+                    cta_pause_sec=cta_pause_sec,
+                )
+                if audio_path.exists() and audio_path.stat().st_size > 1000:
+                    logger.info(f"  [*] Đã dùng giọng clone offline từ '{clone_sample.name}'.")
+                    synthesized = True
+            except Exception as exc:
+                logger.warning(f"  [!] Không thể clone giọng từ '{clone_sample.name}' ({exc}), chuyển về edge-tts NamMinhNeural.")
+                audio_path.unlink(missing_ok=True)
+        else:
+            logger.info("  [*] Phát hiện voice_sample.wav nhưng máy không có GPU CUDA -> dùng edge-tts + EQ Review Phim.")
+
+    keys = _resolve_runtime_keys(config)
+    pref = keys["preferred_tts"]
+    vn_order: list[str] = []
+    if pref == "fpt":
+        vn_order = ["fpt", "viettel"]
+    elif pref not in ("edge", "piper"):
+        vn_order = ["viettel", "fpt"]
+
+    if not synthesized:
+        for provider in vn_order:
+            if provider == "viettel" and keys["viettel_token"]:
+                try:
+                    events = _synthesize_viettel_ai(
+                        safe_text,
+                        audio_path,
+                        token=keys["viettel_token"],
+                        voice=keys["viettel_voice"],
+                    )
+                    if audio_path.exists() and audio_path.stat().st_size > 1000:
+                        logger.info(f"  [*] Đã dùng giọng Viettel AI ({keys['viettel_voice']}).")
+                        synthesized = True
+                        break
+                except Exception as exc:
+                    logger.warning(f"  [!] Viettel AI TTS lỗi ({exc}), thử nguồn kế tiếp.")
+                    audio_path.unlink(missing_ok=True)
+            elif provider == "fpt" and keys["fpt_api_key"]:
+                try:
+                    events = _synthesize_fpt_ai(
+                        safe_text,
+                        audio_path,
+                        api_key=keys["fpt_api_key"],
+                        voice=keys["fpt_voice"],
+                    )
+                    if audio_path.exists() and audio_path.stat().st_size > 1000:
+                        logger.info(f"  [*] Đã dùng giọng FPT.AI ({keys['fpt_voice']}).")
+                        synthesized = True
+                        break
+                except Exception as exc:
+                    logger.warning(f"  [!] FPT.AI TTS lỗi ({exc}), thử nguồn kế tiếp.")
+                    audio_path.unlink(missing_ok=True)
+
+    if not synthesized and not _EDGE_TTS_CIRCUIT_OPEN:
         last_exc: Exception | None = None
+        raw_edge_mp3 = audio_path.parent / "edge_raw_tmp.mp3"
         attempts = [
             (voice, "WordBoundary", 0.0),
-            (alt_voice, "WordBoundary", 1.2),
-            (voice, "SentenceBoundary", 1.8),
+            (voice, "SentenceBoundary", 2.0),
+            (alt_voice, "WordBoundary", 4.0),
         ]
 
         for active_voice, boundary_mode, delay_sec in attempts:
@@ -513,16 +1114,17 @@ async def generate_voice_and_ass(
             try:
                 async def _fetch_tts() -> list[dict]:
                     local_events: list[dict] = []
+                    # Never pass pitch so Microsoft edge-tts keeps natural default pitch and avoids 1006 blocks
                     communicate = edge_tts.Communicate(
                         safe_text,
                         active_voice,
                         rate=rate,
                         boundary=boundary_mode,
-                        connect_timeout=6,
-                        receive_timeout=15,
-                        max_retries=0,
+                        connect_timeout=8,
+                        receive_timeout=35,
+                        max_retries=1,
                     )
-                    with open(audio_path, "wb") as f:
+                    with open(raw_edge_mp3, "wb") as f:
                         async for chunk in communicate.stream():
                             if chunk["type"] == "audio":
                                 f.write(chunk["data"])
@@ -536,23 +1138,44 @@ async def generate_voice_and_ass(
                                     )
                     return local_events
 
-                events = await asyncio.wait_for(_fetch_tts(), timeout=18.0)
-                if audio_path.exists() and audio_path.stat().st_size > 1000:
+                events = await asyncio.wait_for(_fetch_tts(), timeout=45.0)
+                if raw_edge_mp3.exists() and raw_edge_mp3.stat().st_size > 1000:
                     if active_voice != voice:
                         logger.warning(f"  [*] Đã tự chuyển dự phòng sang giọng '{active_voice}'.")
+                    events = _expand_edge_audio_pauses(
+                        raw_edge_mp3,
+                        events,
+                        sentences,
+                        audio_path,
+                        cta_start_idx=cta_start_idx,
+                        sentence_pause_sec=sentence_pause_sec,
+                        cta_pause_sec=cta_pause_sec,
+                        review_studio_filter=use_review_fx,
+                        is_male_voice=_is_male_voice_id(active_voice),
+                    )
                     last_exc = None
+                    synthesized = True
                     break
             except Exception as exc:
                 last_exc = exc
-                logger.warning(f"  [!] edge-tts thử ({active_voice}/{boundary_mode}) lỗi: {exc}")
+                logger.warning(
+                    f"  [!] edge-tts thử ({active_voice}/{boundary_mode}) lỗi: {str(exc) or type(exc).__name__}"
+                )
+                raw_edge_mp3.unlink(missing_ok=True)
                 audio_path.unlink(missing_ok=True)
 
         if last_exc is not None:
             _EDGE_TTS_CIRCUIT_OPEN = True
-            logger.warning(
-                "  [*] edge-tts lỗi liên tiếp 3 lần -> bật circuit breaker cho các bài còn lại trong batch, chuyển sang gTTS 0đ đồng bộ từng câu."
+            logger.error(
+                "  [!] edge-tts lỗi liên tiếp 3 lần (bị mạng/server 1006 chặn). Không dùng giọng robot thay thế."
             )
-            events = _synthesize_with_gtts_fallback(safe_text, audio_path, tempo=1.18)
+
+    if not synthesized:
+        raise RuntimeError(
+            "Không thể tạo giọng đọc tự nhiên: (1) chưa có GPU + assets/voice_sample.wav cho VieNeu-TTS, "
+            "(2) chưa cấu hình key Viettel AI / FPT.AI trong config/tts_secrets.json, và (3) edge-tts bị lỗi 1006/kết nối. "
+            "Hãy gắn key Viettel/FPT miễn phí, thêm voice_sample.wav trên PC GPU hoặc đổi sang mạng/4G không chặn Microsoft Edge TTS."
+        )
 
     voice_dur = get_media_duration(audio_path)
     total_dur = voice_dur + 0.4
@@ -566,8 +1189,141 @@ async def generate_voice_and_ass(
         banner_font_size=banner_font_size,
         font_name=font_name,
         words_per_line=4,
+        subtitle_text=subtitle_text,
     )
     return voice_dur
+
+
+def _is_text_table_image(img_path: Path) -> bool:
+    """Detect dense white-background tables or text screenshots via FFmpeg 160x120 grayscale metrics."""
+    w, h = 160, 120
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(img_path),
+                "-vf",
+                f"scale={w}:{h}:flags=bilinear,format=gray",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        data = proc.stdout
+        if proc.returncode != 0 or len(data) != w * h:
+            return False
+    except Exception:
+        return False
+
+    # Reject white-framed scans, tilted photo-mosaics, or document pages with pure-white margins
+    band = 4 * w
+    top_white = sum(1 for px in data[:band] if px >= 242) / band
+    bot_white = sum(1 for px in data[-band:] if px >= 242) / band
+    if top_white >= 0.85 and bot_white >= 0.85:
+        return True
+
+    white_ratio = sum(1 for px in data if px >= 225) / (w * h)
+    if white_ratio < 0.42:
+        return False
+
+    edges = 0
+    total_pairs = h * (w - 1) + (h - 1) * w
+    for y in range(h):
+        row_off = y * w
+        for x in range(w - 1):
+            if abs(data[row_off + x] - data[row_off + x + 1]) >= 30:
+                edges += 1
+    for y in range(h - 1):
+        row_off = y * w
+        next_off = (y + 1) * w
+        for x in range(w):
+            if abs(data[row_off + x] - data[next_off + x]) >= 30:
+                edges += 1
+    edge_ratio = edges / total_pairs
+    return (white_ratio >= 0.45 and edge_ratio >= 0.06) or (white_ratio >= 0.72 and edge_ratio >= 0.03)
+
+
+def _validate_and_store_candidate(
+    raw_bytes: bytes,
+    ctype: str,
+    target_stem: Path,
+    seen_hashes: set[str],
+    min_width: int,
+    min_height: int,
+    max_portrait_aspect: float,
+    source_label: str,
+) -> tuple[Path, int, int] | None:
+    """Deduplicate by SHA-256 and validate dimensions, collage aspect, and table/text-wall filters."""
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    if digest in seen_hashes:
+        logger.info(f"  [IMG-SKIP] Ảnh trùng lặp nội dung: {source_label[:60]}")
+        return None
+
+    low_ct = (ctype or "").lower()
+    ext = ".png" if "png" in low_ct else ".webp" if "webp" in low_ct else ".jpg"
+    img_path = target_stem.with_suffix(ext)
+    img_path.write_bytes(raw_bytes)
+
+    dims = get_image_dimensions(img_path)
+    if not dims:
+        img_path.unlink(missing_ok=True)
+        return None
+    w, h = dims
+    if w < min_width or h < min_height:
+        logger.info(f"  [IMG-SKIP] Ảnh quá nhỏ ({w}x{h} < {min_width}px): {source_label[:60]}")
+        img_path.unlink(missing_ok=True)
+        return None
+    if h / max(1, w) > max_portrait_aspect:
+        logger.info(f"  [IMG-SKIP] Ảnh quá dọc / nghi ghép đôi ({w}x{h}): {source_label[:60]}")
+        img_path.unlink(missing_ok=True)
+        return None
+    if w / max(1, h) > 2.6:
+        logger.info(f"  [IMG-SKIP] Ảnh quá dẹt / banner ({w}x{h}): {source_label[:60]}")
+        img_path.unlink(missing_ok=True)
+        return None
+    if _is_text_table_image(img_path):
+        logger.info(f"  [IMG-SKIP] Ảnh bảng chữ / văn bản dày ({w}x{h}): {source_label[:60]}")
+        img_path.unlink(missing_ok=True)
+        return None
+
+    seen_hashes.add(digest)
+    return img_path, w, h
+
+
+def _download_validated_url(
+    url: str,
+    target_stem: Path,
+    seen_hashes: set[str],
+    min_width: int,
+    min_height: int,
+    max_portrait_aspect: float,
+    timeout: int = 10,
+) -> tuple[Path, int, int] | None:
+    """Download an image URL safely and run the shared candidate validation pipeline."""
+    resp = requests.get(url, headers=HEADERS, timeout=timeout)
+    resp.raise_for_status()
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if ctype and not ctype.startswith("image/"):
+        return None
+    if "svg" in ctype or "gif" in ctype or len(resp.content) < 4096:
+        return None
+    return _validate_and_store_candidate(
+        raw_bytes=resp.content,
+        ctype=ctype,
+        target_stem=target_stem,
+        seen_hashes=seen_hashes,
+        min_width=min_width,
+        min_height=min_height,
+        max_portrait_aspect=max_portrait_aspect,
+        source_label=url,
+    )
 
 
 def prepare_valid_images(
@@ -575,36 +1331,198 @@ def prepare_valid_images(
     job_temp_dir: Path,
     min_width: int = 600,
     min_height: int = 300,
-    max_images: int = 5,
+    max_images: int = 6,
+    max_portrait_aspect: float = 1.35,
+    seen_hashes: set[str] | None = None,
 ) -> list[tuple[Path, int, int]]:
-    """Download candidate images into temp/ and return [(path, w, h)] for images >= min_width x min_height."""
+    """Download candidate article images into temp/ with dedup, collage filter, and text-table rejection."""
     valid: list[tuple[Path, int, int]] = []
+    hashes = seen_hashes if seen_hashes is not None else set()
     for idx, url in enumerate(image_urls):
         if len(valid) >= max_images:
             break
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            resp.raise_for_status()
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if ctype and not ctype.startswith("image/"):
-                continue
-            ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
-            img_path = job_temp_dir / f"img_{idx}{ext}"
-            img_path.write_bytes(resp.content)
-
-            dims = get_image_dimensions(img_path)
-            if not dims:
-                img_path.unlink(missing_ok=True)
-                continue
-            w, h = dims
-            if w < min_width or h < min_height:
-                logger.info(f"  [IMG-SKIP] Ảnh quá nhỏ ({w}x{h} < {min_width}px): {url[:60]}")
-                img_path.unlink(missing_ok=True)
-                continue
-            valid.append((img_path, w, h))
+            res = _download_validated_url(
+                url=url,
+                target_stem=job_temp_dir / f"img_{idx}",
+                seen_hashes=hashes,
+                min_width=min_width,
+                min_height=min_height,
+                max_portrait_aspect=max_portrait_aspect,
+            )
+            if res:
+                valid.append(res)
         except Exception as exc:
             logger.warning(f"  [!] Không tải được ảnh '{url[:60]}': {exc}")
     return valid
+
+
+def _search_pexels_urls(query: str, api_key: str, min_width: int, max_portrait_aspect: float) -> list[str]:
+    resp = requests.get(
+        f"https://api.pexels.com/v1/search?query={quote_plus(query)}&orientation=landscape&per_page=8",
+        headers={**HEADERS, "Authorization": api_key},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    urls: list[str] = []
+    for ph in resp.json().get("photos", []):
+        w = int(ph.get("width") or 0)
+        h = int(ph.get("height") or 0)
+        if w >= min_width and h > 0 and (h / w) <= max_portrait_aspect:
+            src = ph.get("src") or {}
+            chosen = src.get("large2x") or src.get("large") or src.get("original")
+            if chosen:
+                urls.append(chosen)
+    return urls
+
+
+def _search_pixabay_urls(query: str, api_key: str, min_width: int, max_portrait_aspect: float) -> list[str]:
+    resp = requests.get(
+        (
+            f"https://pixabay.com/api/?key={quote_plus(api_key)}&q={quote_plus(query)}"
+            "&image_type=photo&orientation=horizontal&safesearch=true&per_page=8"
+        ),
+        headers=HEADERS,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    urls: list[str] = []
+    for hit in resp.json().get("hits", []):
+        w = int(hit.get("imageWidth") or 0)
+        h = int(hit.get("imageHeight") or 0)
+        if w >= min_width and h > 0 and (h / w) <= max_portrait_aspect:
+            chosen = hit.get("largeImageURL") or hit.get("webformatURL")
+            if chosen:
+                urls.append(chosen)
+    return urls
+
+
+def _search_openverse_urls(query: str, min_width: int, max_portrait_aspect: float) -> list[str]:
+    """Query keyless 0 VND Openverse CC image API for high-resolution landscape photos."""
+    resp = requests.get(
+        (
+            f"https://api.openverse.org/v1/images/?q={quote_plus(query)}"
+            "&page_size=10&license_type=commercial,modification&aspect_ratio=wide&category=photograph"
+        ),
+        headers=HEADERS,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    urls: list[str] = []
+    for item in resp.json().get("results", []):
+        w = int(item.get("width") or 0)
+        h = int(item.get("height") or 0)
+        img_url = (item.get("url") or "").strip()
+        if not img_url or img_url.lower().endswith(".svg"):
+            continue
+        if w >= min_width and h > 0 and (h / w) <= max_portrait_aspect:
+            urls.append(img_url)
+    return urls
+
+
+def _search_wikimedia_urls(query: str, min_width: int, max_portrait_aspect: float) -> list[str]:
+    """Query keyless 0 VND Wikimedia Commons bitmap search API with 1280px thumburl for fast downloads."""
+    resp = requests.get(
+        "https://commons.wikimedia.org/w/api.php",
+        params={
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": f"{query} filetype:bitmap",
+            "gsrnamespace": 6,
+            "gsrlimit": 10,
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime",
+            "iiurlwidth": 1280,
+            "format": "json",
+        },
+        headers=HEADERS,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    pages = (resp.json().get("query") or {}).get("pages") or {}
+    urls: list[str] = []
+    for page in pages.values():
+        infos = page.get("imageinfo") or []
+        if not infos:
+            continue
+        info = infos[0]
+        mime = (info.get("mime") or "").lower()
+        if mime not in ("image/jpeg", "image/png", "image/webp"):
+            continue
+        w = int(info.get("width") or 0)
+        h = int(info.get("height") or 0)
+        if w < min_width or h <= 0 or (h / w) > max_portrait_aspect:
+            continue
+        chosen = info.get("thumburl") or info.get("url")
+        if chosen:
+            urls.append(chosen)
+    return urls
+
+
+def fetch_stock_images(
+    keywords: list[str],
+    needed_count: int,
+    job_temp_dir: Path,
+    seen_hashes: set[str] | None = None,
+    cfg: dict | None = None,
+    min_width: int = 600,
+    min_height: int = 300,
+    max_portrait_aspect: float = 1.35,
+) -> list[tuple[Path, int, int]]:
+    """Fetch up to needed_count royalty-free HD landscape photos using optional Pexels/Pixabay keys or keyless Openverse + Wikimedia Commons."""
+    if needed_count <= 0:
+        return []
+    clean_kws = [k.strip() for k in (keywords or []) if isinstance(k, str) and k.strip()]
+    if not clean_kws:
+        clean_kws = ["modern city", "digital lifestyle"]
+
+    keys = _resolve_runtime_keys(cfg)
+    hashes = seen_hashes if seen_hashes is not None else set()
+    candidate_urls: list[str] = []
+    seen_urls: set[str] = set()
+
+    def _collect(fn, *args) -> None:
+        try:
+            for u in fn(*args):
+                if u not in seen_urls:
+                    seen_urls.add(u)
+                    candidate_urls.append(u)
+        except Exception as exc:
+            logger.warning(f"  [STOCK] Nguồn ảnh miễn phí lỗi nhẹ: {exc}")
+
+    for kw in clean_kws[:3]:
+        if len(candidate_urls) >= needed_count * 4:
+            break
+        if keys["pexels_api_key"]:
+            _collect(_search_pexels_urls, kw, keys["pexels_api_key"], min_width, max_portrait_aspect)
+        if keys["pixabay_api_key"]:
+            _collect(_search_pixabay_urls, kw, keys["pixabay_api_key"], min_width, max_portrait_aspect)
+        _collect(_search_openverse_urls, kw, min_width, max_portrait_aspect)
+        if len(candidate_urls) < needed_count * 2:
+            _collect(_search_wikimedia_urls, kw, min_width, max_portrait_aspect)
+
+    stock_valid: list[tuple[Path, int, int]] = []
+    for idx, url in enumerate(candidate_urls[: max(12, needed_count * 4)]):
+        if len(stock_valid) >= needed_count:
+            break
+        try:
+            res = _download_validated_url(
+                url=url,
+                target_stem=job_temp_dir / f"stock_{idx}",
+                seen_hashes=hashes,
+                min_width=min_width,
+                min_height=min_height,
+                max_portrait_aspect=max_portrait_aspect,
+                timeout=12,
+            )
+            if res:
+                stock_valid.append(res)
+        except Exception:
+            continue
+
+    if stock_valid:
+        logger.info(f"  [STOCK] Đã bổ sung {len(stock_valid)}/{needed_count} ảnh stock 0đ theo từ khóa {clean_kws[:3]}.")
+    return stock_valid
 
 
 def _find_background_clips(track: str) -> list[Path]:
@@ -624,7 +1542,7 @@ def _find_music_tracks() -> list[Path]:
     return sorted(tracks)
 
 
-def _fit_card_size(img_w: int, img_h: int, max_w: int = 960, max_h: int = 720) -> tuple[int, int]:
+def _fit_card_size(img_w: int, img_h: int, max_w: int = 1020, max_h: int = 960) -> tuple[int, int]:
     """Compute even foreground card dimensions after 5%-per-side crop, bounded cleanly between TopHook and subtitles."""
     cw = max(2, int(img_w * 0.90))
     ch = max(2, int(img_h * 0.90))
@@ -649,6 +1567,8 @@ def render_video(
     height = int(video_cfg.get("height", 1920))
     fps = int(video_cfg.get("fps", 30))
     music_vol = float(video_cfg.get("music_volume", 0.11))
+    card_max_w = int(video_cfg.get("card_max_width", 1020))
+    card_max_h = int(video_cfg.get("card_max_height", 960))
 
     total_dur = voice_dur + 0.4
     bg_clips = _find_background_clips(track)
@@ -661,27 +1581,43 @@ def render_video(
     use_images = len(valid_images) >= 2 or (len(valid_images) >= 1 and not bg_clips)
 
     if use_images:
-        # Switch photo / motion direction every 5-6 seconds
-        seg_target_dur = 5.5
-        seg_count = max(2, int(math.ceil(total_dur / seg_target_dur)))
+        if len(valid_images) >= 5:
+            # Show each distinct valid image once without repeating when >=5 unique shots exist
+            chosen_images = valid_images[: min(len(valid_images), 7)]
+            seg_count = len(chosen_images)
+        else:
+            seg_target_dur = 5.5
+            seg_count = max(2, int(math.ceil(total_dur / seg_target_dur)))
+            chosen_images = [valid_images[idx % len(valid_images)] for idx in range(seg_count)]
+
         seg_dur = total_dur / seg_count
         seg_frames = max(30, int(math.ceil(seg_dur * fps)))
 
         seg_labels: list[str] = []
-        for s_idx in range(seg_count):
-            img_path, img_w, img_h = valid_images[s_idx % len(valid_images)]
-            card_w, card_h = _fit_card_size(img_w, img_h, max_w=960, max_h=720)
+        for s_idx, (img_path, img_w, img_h) in enumerate(chosen_images):
+            card_w, card_h = _fit_card_size(img_w, img_h, max_w=card_max_w, max_h=card_max_h)
             in_idx = next_input_idx
             next_input_idx += 1
             input_args.extend(["-i", _rel_posix(img_path)])
 
-            # Fast steady blurred 9:16 backdrop (computed once per segment via loop) + 2x supersampled Ken Burns 1.00x<->1.12x foreground card
-            if s_idx % 2 == 0:
+            # Fast steady blurred 9:16 backdrop (computed once per segment via loop) + 4-mode alternating Ken Burns 1.00x<->1.12x card motion
+            kb_mode = s_idx % 4
+            if kb_mode == 0:
                 zoom_expr = f"1.00+0.12*(on/{seg_frames})"
-                pan_x_expr = f"(iw-iw/zoom)*(0.35+0.30*(on/{seg_frames}))"
+                pan_x_expr = f"(iw-iw/zoom)*(0.30+0.40*(on/{seg_frames}))"
+                pan_y_expr = "(ih-ih/zoom)/2"
+            elif kb_mode == 1:
+                zoom_expr = f"1.12-0.12*(on/{seg_frames})"
+                pan_x_expr = f"(iw-iw/zoom)*(0.70-0.40*(on/{seg_frames}))"
+                pan_y_expr = f"(ih-ih/zoom)*(0.40+0.20*(on/{seg_frames}))"
+            elif kb_mode == 2:
+                zoom_expr = f"1.00+0.12*(on/{seg_frames})"
+                pan_x_expr = f"(iw-iw/zoom)*(0.70-0.40*(on/{seg_frames}))"
+                pan_y_expr = f"(ih-ih/zoom)*(0.60-0.20*(on/{seg_frames}))"
             else:
                 zoom_expr = f"1.12-0.12*(on/{seg_frames})"
-                pan_x_expr = f"(iw-iw/zoom)*(0.65-0.30*(on/{seg_frames}))"
+                pan_x_expr = f"(iw-iw/zoom)*(0.30+0.40*(on/{seg_frames}))"
+                pan_y_expr = "(ih-ih/zoom)/2"
 
             filter_parts.append(
                 f"[{in_idx}:v]split=2[bg_raw{s_idx}][fg_raw{s_idx}];"
@@ -690,7 +1626,7 @@ def render_video(
                 f"loop=loop={seg_frames - 1}:size=1:start=0,setpts=N/({fps}*TB),setsar=1[bg{s_idx}];"
                 f"[fg_raw{s_idx}]crop=iw*0.90:ih*0.90:iw*0.05:ih*0.05,"
                 f"scale={card_w * 2}:{card_h * 2}:flags=lanczos,"
-                f"zoompan=z='{zoom_expr}':x='{pan_x_expr}':y='(ih-ih/zoom)/2':"
+                f"zoompan=z='{zoom_expr}':x='{pan_x_expr}':y='{pan_y_expr}':"
                 f"d={seg_frames}:s={card_w}x{card_h}:fps={fps},setsar=1[fg{s_idx}];"
                 f"[bg{s_idx}][fg{s_idx}]overlay=(W-w)/2:(H-h)/2-20:shortest=1,setsar=1[vseg{s_idx}]"
             )
@@ -819,10 +1755,15 @@ def build_video_package(
     track = item.get("track", "huong_b")
     voice_cfg = config.get("voice", {})
     voice = voice_cfg.get(track, "vi-VN-HoaiMyNeural")
-    rate = voice_cfg.get("rate", "+10%")
+    rate = voice_cfg.get("rate", "+0%")
+    sentence_pause_sec = float(voice_cfg.get("sentence_pause_sec", 0.28))
+    cta_pause_sec = float(voice_cfg.get("cta_pause_sec", 0.45))
+    review_studio_filter = bool(voice_cfg.get("review_studio_filter", False))
 
     video_cfg = config.get("video", {})
     min_img_w = int(video_cfg.get("min_image_width", 600))
+    max_portrait_aspect = float(video_cfg.get("max_image_aspect_portrait", 1.35))
+    target_img_count = max(1, int(video_cfg.get("target_image_count", 5)))
     font_name = _resolve_ass_font_name(video_cfg.get("font_file", "BeVietnamPro-ExtraBold.ttf"))
 
     day_folder = date_str or datetime.now().strftime("%Y-%m-%d")
@@ -851,14 +1792,39 @@ def build_video_package(
                 banner_title=script_pkg.get("banner_title", ""),
                 banner_font_size=int(script_pkg.get("banner_font_size", 46)),
                 font_name=font_name,
+                cfg=config,
+                cta_text=script_pkg.get("cta", ""),
+                sentence_pause_sec=sentence_pause_sec,
+                cta_pause_sec=cta_pause_sec,
+                review_studio_filter=review_studio_filter,
+                subtitle_text=script_pkg.get("display_text", ""),
             )
         )
 
+        seen_hashes: set[str] = set()
         valid_images = prepare_valid_images(
             item.get("images", []),
             job_temp,
             min_width=min_img_w,
+            max_images=max(target_img_count, 6),
+            max_portrait_aspect=max_portrait_aspect,
+            seen_hashes=seen_hashes,
         )
+        # Disable foreign stock injection by default: keep >=2 real article photos, otherwise fallback to backgrounds/ clips
+        enable_stock_fallback = bool(video_cfg.get("enable_stock_fallback", False))
+        min_article_imgs = int(video_cfg.get("min_article_images_before_stock", 2))
+        if enable_stock_fallback and len(valid_images) < min_article_imgs:
+            kw_list = script_pkg.get("image_keywords") or item.get("image_keywords") or []
+            stock_imgs = fetch_stock_images(
+                keywords=kw_list,
+                needed_count=target_img_count - len(valid_images),
+                job_temp_dir=job_temp,
+                seen_hashes=seen_hashes,
+                cfg=config,
+                min_width=min_img_w,
+                max_portrait_aspect=max_portrait_aspect,
+            )
+            valid_images.extend(stock_imgs)
         logger.info(
             f"  [*] Render: voice={voice_dur:.1f}s | valid_images={len(valid_images)} | "
             f"bg_clips={len(_find_background_clips(track))} | music={len(_find_music_tracks())}"
