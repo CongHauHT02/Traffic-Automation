@@ -44,3 +44,27 @@ def get_logger(name: str = "auto_shorts") -> logging.Logger:
     logger.addHandler(stream_handler)
 
     return logger
+
+
+SUPPORTED_PLATFORMS = ("tiktok", "facebook")
+PLATFORM_OUTPUT_FILES = {
+    "tiktok": ("video_tiktok.mp4", "caption_tiktok.txt"),
+    "facebook": ("video_fb.mp4", "caption_fb.txt"),
+}
+
+
+def resolve_export_platforms(cfg: dict | None = None) -> list[str]:
+    """Return ordered list of active export platforms from config['export_platforms']."""
+    raw = (cfg or {}).get("export_platforms") if isinstance(cfg, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return list(SUPPORTED_PLATFORMS)
+    out: list[str] = []
+    for entry in raw:
+        norm = str(entry or "").strip().lower()
+        if norm in ("fb", "facebook", "reels", "fb_reels"):
+            norm = "facebook"
+        elif norm in ("tt", "tiktok"):
+            norm = "tiktok"
+        if norm in SUPPORTED_PLATFORMS and norm not in out:
+            out.append(norm)
+    return out or list(SUPPORTED_PLATFORMS)

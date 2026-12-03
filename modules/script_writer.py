@@ -10,7 +10,7 @@ from pathlib import Path
 
 import requests
 
-from modules import BASE_DIR, get_logger, load_config
+from modules import BASE_DIR, get_logger, load_config, resolve_export_platforms
 
 DEFAULT_AFFILIATE_PATH = BASE_DIR / "config" / "affiliate_catalog.json"
 
@@ -539,30 +539,55 @@ _HOWTO_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DEFAULT_PLATFORM_NEWS_CTA = {
+    "tiktok": {
+        "news_prefixes": (
+            "Bấm dấu cộng kế bên để đón tin nóng mỗi ngày",
+            "Lưu kênh để cập nhật nhanh chuyện đang hot mỗi ngày",
+        ),
+        "caption_footer": "Lưu kênh để cập nhật tin mới mỗi ngày!",
+    },
+    "facebook": {
+        "news_prefixes": (
+            "Nhấn theo dõi trang bên dưới để đón tin nóng mỗi ngày",
+            "Theo dõi trang để cập nhật nhanh chuyện đang hot mỗi ngày",
+        ),
+        "caption_footer": "Theo dõi trang để cập nhật bản tin mới mỗi ngày!",
+    },
+}
+_DEFAULT_NEWS_CTA_PREFIXES = _DEFAULT_PLATFORM_NEWS_CTA["tiktok"]["news_prefixes"]
+_DEFAULT_CAPTION_FOOTER = _DEFAULT_PLATFORM_NEWS_CTA["tiktok"]["caption_footer"]
+_CTA_STATE_PATH = BASE_DIR / "data" / "cta_state.json"
+
+_BANNED_BAIT_RE = re.compile(
+    r"\b(?:follow\s+ngay|thả\s+tim|like\s+share(?:\s+subscribe)?|comment\s+số\s*1|subscribe\s+kênh|bấm\s+like)\b",
+    flags=re.IGNORECASE,
+)
+
 _HUONG_A_HOWTO_CTAS = (
-    "Lưu lại mẹo này ngay kẻo cần dùng tới nhé, bạn còn cách nào hay hơn không?",
-    "Thử áp dụng cách này xem sao rồi quay lại bình luận kết quả cho mình biết nha!",
-    "Đừng quên chia sẻ mẹo nhỏ này cho người thân hoặc bạn bè cùng biết nhé!",
-    "Bạn đã biết thêm mẹo nào giúp xử lý gọn hơn chưa? Chia sẻ ở bình luận nhé!",
-    "Thấy hữu ích nhớ lưu video lại để lúc cần mở ra làm theo ngay nhé!",
+    "bạn còn cách nào xử lý nhanh gọn hơn không?",
+    "bạn đã từng thử áp dụng mẹo nhỏ này chưa?",
+    "theo bạn cách này có dễ áp dụng hằng ngày không?",
+    "bạn muốn xem thêm mẹo đời sống hữu ích nào tiếp theo?",
+    "bạn có kinh nghiệm nào hay hơn về vấn đề này không?",
 )
 
 _NEUTRAL_CTAS = (
-    "Bạn nghĩ sao về câu chuyện này? Để lại ý kiến ở phần bình luận bên dưới nhé!",
-    "Quan điểm của bạn về thông tin này như thế nào? Bình luận bên dưới cùng bàn luận nha!",
-    "Bạn có góc nhìn nào khác về vấn đề này không? Chia sẻ ở phần bình luận nhé!",
-    "Bạn đánh giá sao về thông tin mới này? Chia sẻ ý kiến bên dưới nhé!",
-    "Bạn đánh giá thế nào về diễn biến này? Gửi bình luận ở phía dưới nhé!",
+    "bạn nghĩ sao về câu chuyện này?",
+    "góc nhìn của bạn về thông tin này như thế nào?",
+    "bạn đánh giá thế nào về diễn biến mới này?",
+    "theo bạn câu chuyện này sẽ còn diễn biến ra sao?",
+    "ý kiến của bạn về vấn đề này như thế nào?",
 )
 
 _HOLIDAY_SCHEDULE_CTAS = (
-    "Bạn đã lên kế hoạch gì cho kỳ nghỉ sắp tới chưa? Chia sẻ ở phần bình luận nhé!",
-    "Bạn thấy lịch nghỉ sắp tới thế nào, đã có dự định đi đâu chưa? Bình luận bên dưới nhé!",
+    "bạn đã lên kế hoạch gì cho kỳ nghỉ sắp tới chưa?",
+    "dự định của bạn cho lịch nghỉ sắp tới thế nào?",
 )
 
 _NOTICE_POLICY_CTAS = (
-    "Bạn thấy thông báo mới này có thuận tiện không? Chia sẻ góc nhìn ở phần bình luận nhé!",
-    "Bạn đánh giá thế nào về quy định và lịch trình mới này? Bình luận bên dưới cùng bàn luận nhé!",
+    "bạn thấy quy định mới này có thuận tiện không?",
+    "bạn đánh giá thế nào về thay đổi và lịch trình mới này?",
 )
 
 _HOLIDAY_TOPIC_RE = re.compile(
@@ -631,7 +656,106 @@ def _extract_caption_description(item: dict, title_clean: str) -> str:
     return " ".join(picked).strip() if picked else (summary_clean or title_clean)
 
 
-def _default_cta(
+def _get_platform_cta_cfg(cfg: dict | None, platform: str) -> dict:
+    """Resolve CTA dict for a specific platform ('tiktok' or 'facebook') from config['cta']."""
+    plat = "facebook" if platform == "facebook" else "tiktok"
+    cta_root = (cfg or {}).get("cta", {}) if isinstance((cfg or {}).get("cta"), dict) else {}
+    plat_block = cta_root.get(plat)
+    defaults = _DEFAULT_PLATFORM_NEWS_CTA[plat]
+    if isinstance(plat_block, dict):
+        return {
+            "news_prefixes": plat_block.get("news_prefixes") or defaults["news_prefixes"],
+            "caption_footer": plat_block.get("caption_footer") or defaults["caption_footer"],
+        }
+    return {
+        "news_prefixes": cta_root.get("news_prefixes") or defaults["news_prefixes"],
+        "caption_footer": cta_root.get("caption_footer") or defaults["caption_footer"],
+    }
+
+
+def _advance_news_prefix_index(
+    state_path: Path = _CTA_STATE_PATH,
+    persist: bool = True,
+) -> int:
+    """Advance shared news CTA rotation index once per video so consecutive videos alternate prefixes."""
+    last_idx = -1
+    state: dict = {}
+    if state_path.exists():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+                last_idx = int(state.get("news_prefix_idx", -1))
+        except Exception:
+            state = {}
+
+    next_idx = (last_idx + 1) % 1000
+    if persist:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state["news_prefix_idx"] = next_idx
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return next_idx
+
+
+def _pick_platform_news_prefix(platform: str, prefix_idx: int, cfg: dict | None = None) -> str:
+    p_cfg = _get_platform_cta_cfg(cfg, platform)
+    pool = [str(p).strip().rstrip(",.") for p in p_cfg["news_prefixes"] if str(p).strip()]
+    if not pool:
+        pool = list(_DEFAULT_PLATFORM_NEWS_CTA["facebook" if platform == "facebook" else "tiktok"]["news_prefixes"])
+    return pool[prefix_idx % len(pool)]
+
+
+def _sanitize_policy_cta(text: str) -> str:
+    cleaned = _BANNED_BAIT_RE.sub("", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip(" ,;-")
+
+
+def _strip_existing_channel_prefix(text: str) -> str:
+    cleaned = _sanitize_policy_cta(text)
+    for plat in ("tiktok", "facebook"):
+        for p in _DEFAULT_PLATFORM_NEWS_CTA[plat]["news_prefixes"]:
+            if cleaned.lower().startswith(p.lower()):
+                cleaned = cleaned[len(p) :].lstrip(" ,.:;-")
+    return cleaned
+
+
+def _compose_platform_cta(
+    question_or_cta: str,
+    platform: str,
+    prefix_idx: int,
+    cfg: dict | None = None,
+) -> str:
+    """Pair a contextual open question with the platform's rotating policy-safe follow reminder."""
+    prefix = _pick_platform_news_prefix(platform, prefix_idx, cfg=cfg)
+    body_q = _strip_existing_channel_prefix(question_or_cta)
+    if not body_q:
+        body_q = "bạn nghĩ sao về thông tin này?"
+
+    first_tok = body_q.split(" ", 1)[0]
+    if len(first_tok) > 1 and not first_tok.isupper():
+        body_q = body_q[0].lower() + body_q[1:]
+    return f"{prefix}, {body_q}"
+
+
+def _compose_channel_cta(
+    question_or_cta: str,
+    used_ctas: set[str] | None = None,
+    cfg: dict | None = None,
+    platform: str = "tiktok",
+    prefix_idx: int | None = None,
+) -> str:
+    """Compatibility wrapper composing a policy-safe CTA for the requested platform."""
+    idx = _advance_news_prefix_index() if prefix_idx is None else prefix_idx
+    combined = _compose_platform_cta(question_or_cta, platform=platform, prefix_idx=idx, cfg=cfg)
+    if used_ctas is not None:
+        used_ctas.add(combined)
+    return combined
+
+
+def _select_question_stem(
     track: str,
     matched_product: dict | None,
     is_howto: bool = False,
@@ -639,7 +763,7 @@ def _default_cta(
     item: dict | None = None,
 ) -> str:
     if track == "huong_a" and matched_product:
-        return matched_product["cta"]
+        return str(matched_product["cta"])
 
     haystack = " ".join([item.get("title", ""), item.get("summary", ""), item.get("body_excerpt", "")]) if item else ""
     if _HOLIDAY_TOPIC_RE.search(haystack):
@@ -651,16 +775,39 @@ def _default_cta(
     else:
         pool = _NEUTRAL_CTAS
 
+    chosen_q = pool[0]
     if used_ctas:
-        available = [c for c in pool if c not in used_ctas]
-        if available:
-            chosen = available[0] if pool in (_HOLIDAY_SCHEDULE_CTAS, _NOTICE_POLICY_CTAS) else random.choice(available)
-            used_ctas.add(chosen)
-            return chosen
-    chosen = pool[0] if pool in (_HOLIDAY_SCHEDULE_CTAS, _NOTICE_POLICY_CTAS) else random.choice(pool)
-    if used_ctas is not None:
-        used_ctas.add(chosen)
-    return chosen
+        used_low = " || ".join(u.lower() for u in used_ctas)
+        available_qs = [q for q in pool if q.lower() not in used_low]
+        if available_qs:
+            chosen_q = available_qs[0]
+    return chosen_q
+
+
+def _default_cta(
+    track: str,
+    matched_product: dict | None,
+    is_howto: bool = False,
+    used_ctas: set[str] | None = None,
+    item: dict | None = None,
+    cfg: dict | None = None,
+    platform: str = "tiktok",
+    prefix_idx: int | None = None,
+) -> str:
+    chosen_q = _select_question_stem(
+        track,
+        matched_product,
+        is_howto=is_howto,
+        used_ctas=used_ctas,
+        item=item,
+    )
+    return _compose_channel_cta(
+        chosen_q,
+        used_ctas=used_ctas,
+        cfg=cfg,
+        platform=platform,
+        prefix_idx=prefix_idx,
+    )
 
 
 _TOPIC_IMAGE_KEYWORDS: tuple[tuple[tuple[str, ...], list[str]], ...] = (
@@ -985,9 +1132,14 @@ def _finalize_factual_script(
     used_ctas: set[str] | None,
     is_howto: bool,
     generator: str,
+    cfg: dict | None = None,
 ) -> dict:
     track = item.get("track", "huong_b")
-    cta = _default_cta(track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item)
+    question_stem = _select_question_stem(
+        track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item
+    )
+    prefix_idx = _advance_news_prefix_index()
+    cta = _compose_platform_cta(question_stem, platform="tiktok", prefix_idx=prefix_idx, cfg=cfg)
     hook_c, body_c, cta_c = _enforce_word_budget(hook, initial_body, cta, fallback_pool)
 
     title_clean = _clean_caption_text(item.get("title", ""))
@@ -995,6 +1147,8 @@ def _finalize_factual_script(
         "hook": hook_c,
         "body": body_c,
         "cta": cta_c,
+        "question_stem": question_stem,
+        "prefix_idx": prefix_idx,
         "title": title_clean,
         "description": _extract_caption_description(item, title_clean),
         "hashtags": _default_hashtags(item, is_howto=is_howto),
@@ -1007,6 +1161,7 @@ def _build_template_script(
     item: dict,
     matched_product: dict | None,
     used_ctas: set[str] | None = None,
+    cfg: dict | None = None,
 ) -> dict:
     """Lightweight CPU/RAM-friendly script generator (<50MB RAM) that opens straight into the topic in <2s."""
     title = clean_spoken_segment(item.get("title", ""))
@@ -1022,6 +1177,7 @@ def _build_template_script(
         used_ctas=used_ctas,
         is_howto=is_howto,
         generator="template",
+        cfg=cfg,
     )
 
 
@@ -1029,6 +1185,7 @@ def _build_extractive_script(
     item: dict,
     matched_product: dict | None,
     used_ctas: set[str] | None = None,
+    cfg: dict | None = None,
 ) -> dict:
     """Fact-locked extractive script: selects 2-3 complete non-redundant journalist sentences with zero hallucination."""
     title = clean_spoken_segment(item.get("title", ""))
@@ -1079,6 +1236,7 @@ def _build_extractive_script(
         used_ctas=used_ctas,
         is_howto=is_howto,
         generator="extractive",
+        cfg=cfg,
     )
 
 
@@ -1110,7 +1268,7 @@ def _generate_with_ollama(
     cta_hint = (
         f"CTA bắt buộc dẫn về sản phẩm: {matched_product['cta']}"
         if matched_product
-        else "CTA chỉ kêu gọi bình luận tự nhiên, KHÔNG nhắc đến mua hàng hay sản phẩm nếu bài không liên quan."
+        else "CTA chỉ đặt câu hỏi mở tự nhiên theo ngữ cảnh bài báo, TUYỆT ĐỐI KHÔNG dùng từ khóa 'follow ngay', 'thả tim', 'like share', 'comment số 1'."
     )
     track_rule = (
         "Riêng với Hướng A (mẹo/hướng dẫn), phần body BẮT BUỘC phải trích hoặc rút ra ít nhất 1 hành động, cách xử lý hoặc mẹo cụ thể để người xem làm theo ngay (không chỉ kể lại lỗi/sự việc suông)."
@@ -1159,18 +1317,29 @@ def _generate_with_ollama(
     fallback_excerpt = _drop_duplicate_lead_sentence(
         item.get("title", ""), item.get("body_excerpt") or item.get("summary") or ""
     )
-    raw_cta = data.get("cta") or _default_cta(track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item)
+    raw_cta = data.get("cta") or ""
     if matched_product:
         raw_cta = matched_product["cta"]
-    elif used_ctas is not None and raw_cta in used_ctas:
-        raw_cta = _default_cta(track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item)
-    elif used_ctas is not None:
-        used_ctas.add(raw_cta)
+    elif raw_cta:
+        raw_cta = _strip_existing_channel_prefix(raw_cta)
+        if not raw_cta or (used_ctas is not None and any(raw_cta.lower() in u.lower() for u in used_ctas)):
+            raw_cta = _select_question_stem(
+                track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item
+            )
+    else:
+        raw_cta = _select_question_stem(
+            track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item
+        )
+
+    prefix_idx = _advance_news_prefix_index()
+    primary_cta = _compose_platform_cta(raw_cta, platform="tiktok", prefix_idx=prefix_idx, cfg=cfg)
+    if used_ctas is not None:
+        used_ctas.add(primary_cta)
 
     hook_c, body_c, cta_c = _enforce_word_budget(
         data.get("hook") or item.get("title", ""),
         data.get("body") or fallback_excerpt,
-        raw_cta,
+        primary_cta,
         fallback_excerpt,
     )
 
@@ -1201,6 +1370,8 @@ def _generate_with_ollama(
         "hook": hook_c,
         "body": body_c,
         "cta": cta_c,
+        "question_stem": raw_cta,
+        "prefix_idx": prefix_idx,
         "title": title_clean,
         "description": desc_clean,
         "hashtags": tags,
@@ -1218,10 +1389,27 @@ def _generate_with_playwright(item: dict, matched_product: dict | None) -> dict:
     raise RuntimeError("Chế độ Playwright cần cấu hình phiên web AI riêng; chuyển về template an toàn.")
 
 
-def format_caption_txt(item: dict, script_data: dict, matched_product: dict | None) -> str:
-    """Build ready-to-paste caption.txt keeping natural Vietnamese formatting."""
-    hashtags_str = " ".join(script_data.get("hashtags") or ["#shorts", "#xuhuong"])
+def format_caption_txt(
+    item: dict,
+    script_data: dict,
+    matched_product: dict | None,
+    cfg: dict | None = None,
+    platform: str = "tiktok",
+) -> str:
+    """Build platform-tailored caption_tiktok.txt or caption_fb.txt keeping natural Vietnamese formatting."""
+    plat = "facebook" if platform == "facebook" else "tiktok"
+    raw_tags = list(script_data.get("hashtags") or ["#tinhot", "#xuhuong", "#tintuc", "#shorts"])
+    plat_tags = [t for t in raw_tags if t.lower() not in _BANNED_SPAM_HASHTAGS]
+    if plat == "facebook":
+        plat_tags = plat_tags[:4] if len(plat_tags) >= 3 else (plat_tags + ["#xuhuong", "#tintuc", "#shorts"])[:3]
+    else:
+        plat_tags = plat_tags[:5]
+    hashtags_str = " ".join(plat_tags)
+
     track = item.get("track", "huong_b")
+    plat_cta_cfg = _get_platform_cta_cfg(cfg, plat)
+    caption_footer = str(plat_cta_cfg["caption_footer"]).strip()
+    cta_text = script_data.get("cta", "")
 
     if track == "huong_a" and matched_product:
         pinned_comment = (
@@ -1232,17 +1420,20 @@ def format_caption_txt(item: dict, script_data: dict, matched_product: dict | No
     elif track == "huong_a":
         pinned_comment = (
             "[Chưa khớp sản phẩm - tự chọn link hoặc để trống]\n"
-            f"Gợi ý hỏi tương tác: {script_data.get('cta', '')}"
+            f"Gợi ý thảo luận: {cta_text}"
         )
     else:
-        pinned_comment = f"Câu hỏi tương tác: {script_data.get('cta', '')}"
+        label = "Gợi ý thảo luận" if plat == "facebook" else "Câu hỏi tương tác"
+        pinned_comment = f"{label}: {cta_text}"
 
+    comment_block_title = "GỢI Ý THẢO LUẬN" if plat == "facebook" else "BÌNH LUẬN GHIM"
     return (
         f"TIÊU ĐỀ:\n{script_data.get('title', item.get('title', ''))}\n\n"
         f"MÔ TẢ:\n{script_data.get('description', item.get('summary', ''))}\n\n"
         f"HASHTAGS:\n{hashtags_str}\n\n"
-        f"BÌNH LUẬN GHIM:\n{pinned_comment}\n\n"
-        f"NGUỒN THAM KHẢO:\n{item.get('url', '')}\n"
+        f"{comment_block_title}:\n{pinned_comment}\n\n"
+        f"NGUỒN THAM KHẢO:\n{item.get('url', '')}\n\n"
+        f"{caption_footer}\n"
     )
 
 
@@ -1252,9 +1443,10 @@ def generate_script_package(
     catalog: dict | None = None,
     used_ctas: set[str] | None = None,
 ) -> dict:
-    """Produce display_text, normalized tts_text (85-125 words), and caption_txt for one item."""
+    """Produce shared body + per-platform TikTok/Facebook scripts, normalized TTS text, and captions."""
     config = cfg or load_config()
     aff_catalog = catalog if catalog is not None else load_affiliate_catalog()
+    export_platforms = resolve_export_platforms(config)
 
     matched_product = match_affiliate_product(item, aff_catalog)
     mode = resolve_script_mode(config)
@@ -1264,26 +1456,39 @@ def generate_script_package(
             script_data = _generate_with_ollama(item, config, matched_product, used_ctas=used_ctas)
         except Exception as exc:
             logger.warning(f"[!] Lỗi Ollama ({exc}), tự chuyển về extractive an toàn.")
-            script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas)
+            script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas, cfg=config)
     elif mode == "playwright":
         try:
             script_data = _generate_with_playwright(item, matched_product)
         except Exception as exc:
             logger.warning(f"[!] Fallback từ Playwright sang extractive ({exc}).")
-            script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas)
+            script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas, cfg=config)
     elif mode == "template":
-        script_data = _build_template_script(item, matched_product, used_ctas=used_ctas)
+        script_data = _build_template_script(item, matched_product, used_ctas=used_ctas, cfg=config)
     else:
-        script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas)
+        script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas, cfg=config)
 
-    display_text = " ".join(
-        part for part in (script_data["hook"], script_data["body"], script_data["cta"]) if part
-    ).strip()
+    # Extract base question stem & shared prefix index so TikTok and Facebook stay aligned on topic but use platform-specific phrasing
+    question_stem = script_data.get("question_stem") or _strip_existing_channel_prefix(script_data["cta"])
+    prefix_idx = script_data.get("prefix_idx")
+    if prefix_idx is None:
+        prefix_idx = 0
 
-    # Apply TTS normalization ONLY to tts_text; caption.txt keeps natural Vietnamese spelling.
-    tts_text = normalize_for_tts(display_text)
+    platforms_pkg: dict[str, dict] = {}
+    max_cta_words = 0
+    for plat in ("tiktok", "facebook"):
+        p_cta = clean_spoken_segment(
+            _compose_platform_cta(question_stem, platform=plat, prefix_idx=int(prefix_idx), cfg=config)
+        )
+        max_cta_words = max(max_cta_words, len(p_cta.split()))
+        platforms_pkg[plat] = {"cta": p_cta}
+
+    # Trim shared body against the longest platform CTA so BOTH platform scripts stay within MAX_WORDS
+    body_display = " ".join(part for part in (script_data["hook"], script_data["body"]) if part).strip()
+    longest_cta = max((v["cta"] for v in platforms_pkg.values()), key=lambda s: len(s.split()))
     for _ in range(10):
-        tts_words = tts_text.split()
+        probe_tts = normalize_for_tts(f"{body_display} {longest_cta}".strip())
+        tts_words = probe_tts.split()
         if len(tts_words) <= MAX_WORDS:
             break
         excess = max(1, len(tts_words) - MAX_WORDS)
@@ -1293,14 +1498,36 @@ def generate_script_package(
         script_data["body"] = _trim_text_cleanly(
             script_data["body"],
             len(body_words) - excess,
-            min_words_preferred=max(20, MIN_WORDS - len(script_data["hook"].split()) - len(script_data["cta"].split())),
+            min_words_preferred=max(20, MIN_WORDS - len(script_data["hook"].split()) - max_cta_words),
         )
-        display_text = " ".join(
-            part for part in (script_data["hook"], script_data["body"], script_data["cta"]) if part
-        ).strip()
-        tts_text = normalize_for_tts(display_text)
+        body_display = " ".join(part for part in (script_data["hook"], script_data["body"]) if part).strip()
 
-    caption_txt = format_caption_txt(item, script_data, matched_product)
+    body_tts = normalize_for_tts(body_display)
+    for plat, p_data in platforms_pkg.items():
+        p_cta = p_data["cta"]
+        p_disp = f"{body_display} {p_cta}".strip()
+        p_tts = normalize_for_tts(p_disp)
+        p_cta_tts = normalize_for_tts(p_cta)
+        plat_tags = list(script_data["hashtags"])
+        if plat == "facebook":
+            plat_tags = plat_tags[:4]
+        p_script_copy = {**script_data, "cta": p_cta, "hashtags": plat_tags}
+        p_caption = format_caption_txt(item, p_script_copy, matched_product, cfg=config, platform=plat)
+        p_data.update(
+            {
+                "display_text": p_disp,
+                "tts_text": p_tts,
+                "cta_tts_text": p_cta_tts,
+                "tts_word_count": len(p_tts.split()),
+                "caption_txt": p_caption,
+                "hashtags": plat_tags,
+            }
+        )
+        if used_ctas is not None and plat in export_platforms:
+            used_ctas.add(p_cta)
+
+    primary_plat = export_platforms[0]
+    primary_data = platforms_pkg[primary_plat]
     raw_title = (script_data.get("title") or item.get("title", "")).strip()
     banner_seed = (
         (script_data.get("description") or item.get("summary") or raw_title).strip()
@@ -1311,13 +1538,17 @@ def generate_script_package(
     return {
         "hook": script_data["hook"],
         "body": script_data["body"],
-        "cta": script_data["cta"],
+        "cta": primary_data["cta"],
+        "body_display_text": body_display,
+        "body_tts_text": body_tts,
+        "platforms": platforms_pkg,
+        "export_platforms": export_platforms,
         "banner_title": banner_title,
         "banner_font_size": banner_font_size,
-        "display_text": display_text,
-        "tts_text": tts_text,
-        "tts_word_count": len(tts_text.split()),
-        "caption_txt": caption_txt,
+        "display_text": primary_data["display_text"],
+        "tts_text": primary_data["tts_text"],
+        "tts_word_count": primary_data["tts_word_count"],
+        "caption_txt": primary_data["caption_txt"],
         "image_keywords": script_data.get("image_keywords") or extract_visual_keywords(item),
         "matched_product": matched_product,
         "generator": script_data["generator"],

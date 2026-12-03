@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from modules import BASE_DIR, get_logger, load_config
+from modules import BASE_DIR, PLATFORM_OUTPUT_FILES, get_logger, load_config, resolve_export_platforms
 from modules.collector import (
     DEFAULT_DB_PATH,
     REVIEW_CSV_PATH,
@@ -74,14 +74,25 @@ def _process_selected_items(
                 )
 
                 out_dir = build_video_package(item, script_pkg, config, date_str=today_str)
-                mp4_path = out_dir / "video.mp4"
-                cap_path = out_dir / "caption.txt"
-                if not mp4_path.exists() or mp4_path.stat().st_size < 10_000 or not cap_path.exists():
-                    raise RuntimeError("Thiếu hoặc hỏng file đầu ra video.mp4 / caption.txt")
+                platforms = resolve_export_platforms(config)
+                missing_or_corrupt: list[str] = []
+                exported_files: list[str] = []
+                for plat in platforms:
+                    mp4_name, cap_name = PLATFORM_OUTPUT_FILES[plat]
+                    mp4_path = out_dir / mp4_name
+                    cap_path = out_dir / cap_name
+                    if not mp4_path.exists() or mp4_path.stat().st_size < 10_000 or not cap_path.exists():
+                        missing_or_corrupt.append(f"{mp4_name} / {cap_name}")
+                    else:
+                        exported_files.append(mp4_name)
+                if missing_or_corrupt:
+                    raise RuntimeError(
+                        "Thiếu hoặc hỏng file đầu ra: " + ", ".join(missing_or_corrupt)
+                    )
 
                 mark_done(conn, item["item_id"], out_dir)
                 outputs.append(out_dir)
-                logger.info(f"  -> [DONE] {out_dir}")
+                logger.info(f"  -> [DONE] {out_dir} ({', '.join(exported_files)})")
             except Exception as exc:
                 failed_count += 1
                 logger.exception(f"  -> [FAILED] Bài '{item['title']}': {exc}")
@@ -202,12 +213,23 @@ def build_article_from_url(
     if res["success"] == 0 or not res["outputs"]:
         raise RuntimeError(f"Không dựng được video cho URL '{url}'. Xem logs/run.log để biết chi tiết.")
     out_dir = res["outputs"][0]
+    platforms = resolve_export_platforms(config)
+    primary_mp4_name, primary_cap_name = PLATFORM_OUTPUT_FILES[platforms[0]]
+    tiktok_mp4 = out_dir / PLATFORM_OUTPUT_FILES["tiktok"][0]
+    tiktok_cap = out_dir / PLATFORM_OUTPUT_FILES["tiktok"][1]
+    fb_mp4 = out_dir / PLATFORM_OUTPUT_FILES["facebook"][0]
+    fb_cap = out_dir / PLATFORM_OUTPUT_FILES["facebook"][1]
     return {
         **res,
         "item": item,
         "out_dir": out_dir,
-        "video_path": out_dir / "video.mp4",
-        "caption_path": out_dir / "caption.txt",
+        "platforms": platforms,
+        "video_path": out_dir / primary_mp4_name,
+        "caption_path": out_dir / primary_cap_name,
+        "video_tiktok_path": tiktok_mp4 if "tiktok" in platforms and tiktok_mp4.exists() else None,
+        "caption_tiktok_path": tiktok_cap if "tiktok" in platforms and tiktok_cap.exists() else None,
+        "video_fb_path": fb_mp4 if "facebook" in platforms and fb_mp4.exists() else None,
+        "caption_fb_path": fb_cap if "facebook" in platforms and fb_cap.exists() else None,
     }
 
 
@@ -250,8 +272,15 @@ def run_gold_now_mode(cfg: dict | None = None) -> dict:
     os.chdir(BASE_DIR)
     res = build_gold_video_package(cfg=cfg)
     logger.info("==========================================")
-    logger.info(f"[DONE GOLD REALTIME] {res['video_path']}")
-    logger.info(f"[CAPTION]            {res['caption_path']}")
+    if res.get("video_tiktok_path"):
+        logger.info(f"[DONE GOLD TIKTOK]   {res['video_tiktok_path']}")
+        logger.info(f"[CAPTION TIKTOK]     {res['caption_tiktok_path']}")
+    if res.get("video_fb_path"):
+        logger.info(f"[DONE GOLD FACEBOOK] {res['video_fb_path']}")
+        logger.info(f"[CAPTION FACEBOOK]   {res['caption_fb_path']}")
+    if not res.get("video_tiktok_path") and not res.get("video_fb_path"):
+        logger.info(f"[DONE GOLD REALTIME] {res['video_path']}")
+        logger.info(f"[CAPTION]            {res['caption_path']}")
     logger.info("==========================================")
     return res
 

@@ -100,8 +100,13 @@ def _enqueue_job(kind: str, label: str, worker_fn) -> dict[str, Any]:
         "created_at": now_str,
         "finished_at": "",
         "out_dir": "",
+        "platforms": [],
         "video_path": "",
         "caption_path": "",
+        "video_tiktok_path": "",
+        "caption_tiktok_path": "",
+        "video_fb_path": "",
+        "caption_fb_path": "",
         "error": "",
     }
     with _JOB_LOCK:
@@ -115,9 +120,19 @@ def _enqueue_job(kind: str, label: str, worker_fn) -> dict[str, Any]:
                 job_rec["status"] = "done"
                 job_rec["finished_at"] = _utc_now().astimezone(VN_TZ).strftime("%H:%M:%S")
                 job_rec["out_dir"] = str(res.get("out_dir") or "")
+                job_rec["platforms"] = list(res.get("platforms") or [])
                 job_rec["video_path"] = str(res.get("video_path") or "")
                 job_rec["caption_path"] = str(res.get("caption_path") or "")
-            _append_ui_log(f"Hoàn tất job #{job_id}: {job_rec['video_path']}")
+                job_rec["video_tiktok_path"] = str(res.get("video_tiktok_path") or "")
+                job_rec["caption_tiktok_path"] = str(res.get("caption_tiktok_path") or "")
+                job_rec["video_fb_path"] = str(res.get("video_fb_path") or "")
+                job_rec["caption_fb_path"] = str(res.get("caption_fb_path") or "")
+            done_outputs = [
+                p
+                for p in (job_rec["video_tiktok_path"], job_rec["video_fb_path"])
+                if p
+            ] or ([job_rec["video_path"]] if job_rec["video_path"] else [])
+            _append_ui_log(f"Hoàn tất job #{job_id}: {' | '.join(done_outputs)}")
         except Exception as exc:
             with _JOB_LOCK:
                 job_rec["status"] = "failed"
@@ -588,7 +603,14 @@ function renderJobs(jobs, logs) {
       ? `<button class="btn btn-ghost" style="padding:5px 10px;font-size:11px;" onclick='openFolder(${JSON.stringify(j.out_dir)})'>📂 Mở thư mục</button>`
       : '';
     const errTxt = j.error ? `<div style="color:#fca5a5;margin-top:3px;">${esc(j.error)}</div>` : '';
-    return `<div class="job-item"><div>${stBadge} <strong>${esc(j.label)}</strong> (${esc(j.created_at)})${errTxt}</div>${openBtn}</div>`;
+    const outFiles = [];
+    if (j.video_tiktok_path) outFiles.push(`<div>🎵 TikTok: <code>${esc(j.video_tiktok_path)}</code></div>`);
+    if (j.video_fb_path) outFiles.push(`<div>📘 Facebook: <code>${esc(j.video_fb_path)}</code></div>`);
+    if (!outFiles.length && j.video_path) outFiles.push(`<div>🎬 Output: <code>${esc(j.video_path)}</code></div>`);
+    const filesHtml = outFiles.length
+      ? `<div style="color:#94a3b8;font-size:11px;margin-top:4px;line-height:1.5;">${outFiles.join('')}</div>`
+      : '';
+    return `<div class="job-item"><div>${stBadge} <strong>${esc(j.label)}</strong> (${esc(j.created_at)})${filesHtml}${errTxt}</div>${openBtn}</div>`;
   }).join('');
 
   const logEl = document.getElementById('liveLogs');

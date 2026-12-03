@@ -17,7 +17,7 @@ from typing import Any
 
 import requests
 
-from modules import BASE_DIR, get_logger, load_config
+from modules import BASE_DIR, PLATFORM_OUTPUT_FILES, get_logger, load_config, resolve_export_platforms
 from modules.collector import HEADERS, VN_TZ, _utc_now
 from modules.script_writer import normalize_for_tts
 from modules.video_builder import (
@@ -28,7 +28,7 @@ from modules.video_builder import (
     _rel_posix,
     check_ffmpeg_tools,
     detect_video_encoder,
-    generate_voice_and_ass,
+    synthesize_shared_body_and_platform_ctas,
 )
 
 GOLD_SNAPSHOTS_PATH = BASE_DIR / "data" / "gold_snapshots.json"
@@ -43,7 +43,26 @@ GOLD_CAFEF_URL = "https://cafef.vn/du-lieu/gia-vang-hom-nay/trong-nuoc.chn"
 
 VOLATILITY_THRESHOLD_VND = 300_000
 MIN_GOLD_WORDS = 60
-MAX_GOLD_WORDS = 80
+MAX_GOLD_WORDS = 96
+
+DEFAULT_GOLD_CTA_ROTATIONS = {
+    "tiktok": (
+        "Bấm dấu cộng bên cạnh để cập nhật nhanh giá vàng mỗi ngày, theo bạn chiều nay tăng tiếp hay hạ nhiệt?",
+        "Lưu kênh để không bỏ lỡ biến động thị trường sớm nhất, tầm giá này bạn chọn mua hay chờ thêm?",
+        "Hẹn gặp bạn ở bản tin cập nhật tiếp theo, góc nhìn của bạn về nhịp giá hôm nay thế nào?",
+    ),
+    "facebook": (
+        "Nhấn theo dõi trang bên dưới để cập nhật nhanh giá vàng mỗi ngày, theo bạn chiều nay tăng tiếp hay hạ nhiệt?",
+        "Đừng bỏ lỡ biến động thị trường sớm nhất trên trang mỗi ngày nhé, tầm giá này bạn chọn mua hay chờ thêm?",
+        "Hẹn gặp bạn ở bản tin tiếp theo trên trang, góc nhìn của bạn về nhịp giá hôm nay thế nào?",
+    ),
+}
+DEFAULT_GOLD_CTA_ROTATION = DEFAULT_GOLD_CTA_ROTATIONS["tiktok"]
+DEFAULT_CAPTION_FOOTERS = {
+    "tiktok": "Lưu kênh để cập nhật tin mới mỗi ngày!",
+    "facebook": "Theo dõi trang để cập nhật bản tin mới mỗi ngày!",
+}
+DEFAULT_CAPTION_FOOTER = DEFAULT_CAPTION_FOOTERS["tiktok"]
 
 logger = get_logger("gold_realtime")
 
@@ -486,8 +505,72 @@ def _trim_gold_words(text: str, max_words: int = MAX_GOLD_WORDS) -> str:
     return cand.rstrip(",;:") + "."
 
 
-def build_gold_script_package(gold_data: dict[str, Any]) -> dict[str, Any]:
-    """Generate a concise 22-28s (60-80 display words) factual gold script anchored on live HH:MM."""
+def _get_gold_platform_cta_cfg(cfg: dict | None, platform: str) -> dict[str, Any]:
+    plat = "facebook" if platform == "facebook" else "tiktok"
+    cta_root = (cfg or {}).get("cta", {}) if isinstance((cfg or {}).get("cta"), dict) else {}
+    plat_block = cta_root.get(plat)
+    defaults = DEFAULT_GOLD_CTA_ROTATIONS[plat]
+    default_footer = DEFAULT_CAPTION_FOOTERS[plat]
+    if isinstance(plat_block, dict):
+        pool = [str(c).strip() for c in (plat_block.get("gold_rotation") or defaults) if str(c).strip()]
+        footer = str(plat_block.get("caption_footer") or default_footer).strip()
+        return {"gold_rotation": pool or list(defaults), "caption_footer": footer}
+    pool = [str(c).strip() for c in (cta_root.get("gold_rotation") or defaults) if str(c).strip()] if plat == "tiktok" else list(defaults)
+    footer = str(cta_root.get("caption_footer") or default_footer).strip() if plat == "tiktok" else default_footer
+    return {"gold_rotation": pool or list(defaults), "caption_footer": footer}
+
+
+def _advance_gold_cta_index(
+    state_path: Path = GOLD_SNAPSHOTS_PATH,
+    persist: bool = True,
+    cta_index: int | None = None,
+) -> int:
+    """Advance gold CTA rotation index sequentially (0 -> 1 -> 2 -> 0) once per video."""
+    data: dict[str, Any] = {}
+    last_idx = -1
+    if state_path.exists():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+                last_idx = int(data.get("last_gold_cta_idx", -1))
+        except Exception:
+            data = {}
+
+    next_idx = int(cta_index) if cta_index is not None else (last_idx + 1)
+    if persist:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            data["last_gold_cta_idx"] = next_idx % 3
+            state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return next_idx
+
+
+def _pick_next_gold_cta(
+    cfg: dict | None = None,
+    state_path: Path = GOLD_SNAPSHOTS_PATH,
+    persist: bool = True,
+    cta_index: int | None = None,
+    platform: str = "tiktok",
+) -> str:
+    """Rotate gold channel CTAs sequentially across videos without repeating back-to-back."""
+    plat_cfg = _get_gold_platform_cta_cfg(cfg, platform)
+    pool = plat_cfg["gold_rotation"]
+    idx = _advance_gold_cta_index(state_path=state_path, persist=persist, cta_index=cta_index)
+    return pool[idx % len(pool)]
+
+
+def build_gold_script_package(
+    gold_data: dict[str, Any],
+    cfg: dict | None = None,
+    persist_cta: bool = True,
+    cta_index: int | None = None,
+) -> dict[str, Any]:
+    """Generate shared 3-part gold narration + per-platform TikTok/Facebook CTAs and captions."""
+    config = cfg or load_config()
+    export_platforms = resolve_export_platforms(config)
     hh_mm = gold_data["hh_mm"]
     dd_mm = gold_data["dd_mm"]
     buy_tr = gold_data["sjc_buy_tr"].rstrip("0").rstrip(".")
@@ -508,71 +591,155 @@ def build_gold_script_package(gold_data: dict[str, Any]) -> dict[str, Any]:
     else:
         move_short = "tạm đi ngang"
 
+    bars = gold_data.get("bars") or []
+    other_bar = next((b for b in bars if "SJC" not in str(b.get("brand", "")).upper()), None)
+
     rings = gold_data.get("rings_9999") or []
     sjc_ring = next((r for r in rings if "SJC" in r["brand"]), None)
     other_ring = next((r for r in rings if "SJC" not in r["brand"]), None)
 
-    ring_line = ""
     if sjc_ring:
         r_buy = sjc_ring["buy_tr"].rstrip("0").rstrip(".")
         r_sell = sjc_ring["sell_tr"].rstrip("0").rstrip(".")
-        ring_line = f"Với vàng nhẫn 9999, SJC niêm yết {r_buy} triệu đến {r_sell} triệu đồng/lượng."
+        ring_line = f"Ở nhóm vàng nhẫn 9999, SJC niêm yết {r_buy} triệu đến {r_sell} triệu đồng/lượng."
         if other_ring:
             o_sell = other_ring["sell_tr"].rstrip("0").rstrip(".")
             ring_line = (
                 f"Ở nhóm vàng nhẫn 9999, SJC niêm yết {r_buy} triệu đến {r_sell} triệu, "
                 f"trong khi {other_ring['brand']} bán ra quanh {o_sell} triệu đồng/lượng."
             )
+    else:
+        ring_line = "Ở nhóm vàng nhẫn 9999, giá tiếp tục bám sát diễn biến vàng miếng SJC."
 
     hook = f"Cập nhật giá vàng lúc {hh_mm} ngày {dd_mm}."
-    body = (
-        f"Giá vàng miếng SJC vừa {move_short} {gold_data.get('baseline_label', '')}, "
-        f"mua vào {buy_tr} triệu và bán ra {sell_tr} triệu đồng/lượng, "
-        f"chênh lệch mua bán giữ ở mức {spread_tr} triệu. {ring_line}"
-    ).replace("  ", " ").strip()
-    cta = "Theo bạn giá vàng chiều nay tăng tiếp hay hạ nhiệt? Bình luận ngay bên dưới nhé!"
+    baseline_lbl = gold_data.get("baseline_label", "").strip()
+    part1_sjc_hook = re.sub(
+        r"\s+",
+        " ",
+        f"{hook} Giá vàng miếng SJC vừa {move_short} {baseline_lbl}, mua vào {buy_tr} triệu và bán ra {sell_tr} triệu đồng/lượng.",
+    ).strip()
 
-    display_text = f"{hook} {body} {cta}".strip()
-    if len(display_text.split()) > MAX_GOLD_WORDS:
-        compact_body = (
-            f"Giá vàng miếng SJC vừa {move_short}, mua vào {buy_tr} triệu, bán ra {sell_tr} triệu đồng/lượng, "
-            f"chênh lệch {spread_tr} triệu. {ring_line}"
-        ).strip()
-        display_text = f"{hook} {compact_body} {cta}".strip()
-    if len(display_text.split()) > MAX_GOLD_WORDS:
-        display_text = _trim_gold_words(f"{hook} {body}", MAX_GOLD_WORDS - 18) + f" {cta}"
-    if len(display_text.split()) < MIN_GOLD_WORDS:
-        display_text = f"{hook} {body} Người mua nên theo dõi biến động theo giờ. {cta}".strip()
+    if other_bar:
+        ob_sell = str(other_bar.get("sell_tr", "")).rstrip("0").rstrip(".")
+        part2_sjc_table = (
+            f"Trên bảng so sánh, {other_bar['brand']} bán ra {ob_sell} triệu, "
+            f"chênh lệch mua bán SJC giữ ở mức {spread_tr} triệu đồng/lượng."
+        )
+    else:
+        part2_sjc_table = f"Chênh lệch mua bán vàng miếng SJC hiện giữ ở mức {spread_tr} triệu đồng/lượng."
 
-    tts_text = normalize_for_tts(display_text)
+    rot_idx = _advance_gold_cta_index(persist=persist_cta, cta_index=cta_index)
+    plat_ctas = {
+        plat: _get_gold_platform_cta_cfg(config, plat)["gold_rotation"][
+            rot_idx % len(_get_gold_platform_cta_cfg(config, plat)["gold_rotation"])
+        ]
+        for plat in ("tiktok", "facebook")
+    }
+    longest_cta = max(plat_ctas.values(), key=lambda s: len(s.split()))
 
-    hashtags = ["#giavanghomnay", "#vangSJC", "#vang9999", "#taichinh", "#xuhuong"]
+    # Fit shared body parts cleanly within word budget against the longest platform CTA
+    probe_disp = f"{part1_sjc_hook} {part2_sjc_table} {ring_line} {longest_cta}".strip()
+    if len(probe_disp.split()) > MAX_GOLD_WORDS:
+        part1_sjc_hook = (
+            f"{hook} Giá vàng miếng SJC {move_short}, mua {buy_tr} triệu và bán ra {sell_tr} triệu đồng/lượng."
+        )
+        probe_disp = f"{part1_sjc_hook} {part2_sjc_table} {ring_line} {longest_cta}".strip()
+    if len(probe_disp.split()) > MAX_GOLD_WORDS and other_bar:
+        part2_sjc_table = f"Chênh lệch mua bán SJC giữ ở mức {spread_tr} triệu đồng/lượng."
+        probe_disp = f"{part1_sjc_hook} {part2_sjc_table} {ring_line} {longest_cta}".strip()
+    if len(probe_disp.split()) < MIN_GOLD_WORDS:
+        part2_sjc_table = f"{part2_sjc_table} Người mua nên theo dõi biến động theo giờ."
+
+    body_parts = [
+        {
+            "name": "part1_sjc_hook",
+            "display_text": part1_sjc_hook,
+            "tts_text": normalize_for_tts(part1_sjc_hook),
+            "pause_after": 0.28,
+        },
+        {
+            "name": "part2_sjc_table",
+            "display_text": part2_sjc_table,
+            "tts_text": normalize_for_tts(part2_sjc_table),
+            "pause_after": 0.32,
+        },
+        {
+            "name": "part3_ring9999",
+            "display_text": ring_line,
+            "tts_text": normalize_for_tts(ring_line),
+            "pause_after": 0.45,
+        },
+    ]
+
     title = f"Giá vàng {hh_mm} ngày {gold_data['dd_mm_yyyy']}: SJC bán ra {sell_tr} triệu đồng/lượng"
     description = (
         f"Cập nhật giá vàng trực tiếp lúc {gold_data['timestamp_vn']}: "
         f"SJC mua vào {buy_tr} triệu - bán ra {sell_tr} triệu đồng/lượng ({gold_data['delta_text']})."
     )
-    caption_txt = (
-        f"TIÊU ĐỀ:\n{title}\n\n"
-        f"MÔ TẢ:\n{description}\n\n"
-        f"HASHTAGS:\n{' '.join(hashtags)}\n\n"
-        f"BÌNH LUẬN GHIM:\nCâu hỏi tương tác: {cta}\n\n"
-        f"NGUỒN THAM KHẢO:\n{SJC_JSON_URL}\n"
-    )
+
+    platforms_pkg: dict[str, dict[str, Any]] = {}
+    for plat in ("tiktok", "facebook"):
+        p_cta = plat_ctas[plat]
+        p_cfg = _get_gold_platform_cta_cfg(config, plat)
+        p_footer = p_cfg["caption_footer"]
+        p_tags = (
+            ["#giavanghomnay", "#vangSJC", "#vang9999", "#taichinh"]
+            if plat == "facebook"
+            else ["#giavanghomnay", "#vangSJC", "#vang9999", "#taichinh", "#xuhuong"]
+        )
+        p_disp = f"{part1_sjc_hook} {part2_sjc_table} {ring_line} {p_cta}".strip()
+        p_tts = normalize_for_tts(p_disp)
+        block_title = "GỢI Ý THẢO LUẬN" if plat == "facebook" else "BÌNH LUẬN GHIM"
+        q_label = "Câu hỏi thảo luận" if plat == "facebook" else "Câu hỏi tương tác"
+        p_caption = (
+            f"TIÊU ĐỀ:\n{title}\n\n"
+            f"MÔ TẢ:\n{description}\n\n"
+            f"HASHTAGS:\n{' '.join(p_tags)}\n\n"
+            f"{block_title}:\n{q_label}: {p_cta}\n\n"
+            f"NGUỒN THAM KHẢO:\n{SJC_JSON_URL}\n\n"
+            f"{p_footer}\n"
+        )
+        platforms_pkg[plat] = {
+            "cta": p_cta,
+            "cta_tts_text": normalize_for_tts(p_cta),
+            "part3_ring9999_and_cta": f"{ring_line} {p_cta}".strip(),
+            "display_text": p_disp,
+            "tts_text": p_tts,
+            "display_word_count": len(p_disp.split()),
+            "tts_word_count": len(p_tts.split()),
+            "caption_txt": p_caption,
+            "hashtags": p_tags,
+        }
+
+    primary_plat = export_platforms[0]
+    primary_data = platforms_pkg[primary_plat]
+    body = f"{part1_sjc_hook.removeprefix(hook).strip()} {part2_sjc_table} {ring_line}".strip()
     return {
         "hook": hook,
         "body": body,
-        "cta": cta,
-        "display_text": display_text,
-        "tts_text": tts_text,
-        "display_word_count": len(display_text.split()),
-        "tts_word_count": len(tts_text.split()),
-        "caption_txt": caption_txt,
-        "hashtags": hashtags,
+        "cta": primary_data["cta"],
+        "part1_sjc_hook": part1_sjc_hook,
+        "part2_sjc_table": part2_sjc_table,
+        "part3_ring9999": ring_line,
+        "part3_ring9999_and_cta": primary_data["part3_ring9999_and_cta"],
+        "body_parts": body_parts,
+        "platforms": platforms_pkg,
+        "export_platforms": export_platforms,
+        "display_text": primary_data["display_text"],
+        "tts_text": primary_data["tts_text"],
+        "display_word_count": primary_data["display_word_count"],
+        "tts_word_count": primary_data["tts_word_count"],
+        "caption_txt": primary_data["caption_txt"],
+        "hashtags": primary_data["hashtags"],
     }
 
 
-def _build_gold_slides_html(gold_data: dict[str, Any], font_uri: str) -> list[str]:
+def _build_gold_slides_html(
+    gold_data: dict[str, Any],
+    font_uri: str,
+    cta_text: str = "",
+    platform_ctas: dict[str, str] | None = None,
+) -> dict[str, Any]:
     hh_mm = html.escape(gold_data["hh_mm"])
     dd_mm = html.escape(gold_data["dd_mm"])
     full_dt = html.escape(gold_data["timestamp_vn"])
@@ -698,12 +865,25 @@ def _build_gold_slides_html(gold_data: dict[str, Any], font_uri: str) -> list[st
       background: rgba(245, 197, 66, 0.13);
       border: 2px solid #F5C542;
       border-radius: 24px;
-      padding: 28px 34px;
-      font-size: 36px;
+      padding: 24px 32px 22px 32px;
+      font-size: 34px;
       color: #FDE68A;
       text-align: center;
       line-height: 1.35;
     }}
+    .follow-hint {{
+      display: inline-block;
+      margin-top: 14px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1.5px solid rgba(255, 255, 255, 0.42);
+      border-radius: 999px;
+      padding: 8px 24px;
+      font-size: 26px;
+      color: #FFFFFF;
+      letter-spacing: 0.3px;
+    }}
+    .follow-row-tiktok {{ display: flex; justify-content: flex-end; }}
+    .follow-row-fb {{ display: flex; justify-content: flex-start; }}
     """
 
     alert_html = '<span class="alert-pill">⚡ BIẾN ĐỘNG MẠNH</span>' if is_volatile else ""
@@ -756,7 +936,21 @@ def _build_gold_slides_html(gold_data: dict[str, Any], font_uri: str) -> list[st
         f"<tr><td>{html.escape(r['brand'])}</td><td class='num'>{html.escape(r['buy_tr'])}</td><td class='num sell'>{html.escape(r['sell_tr'])}</td></tr>"
         for r in rings_to_show
     )
-    slide3 = f"""<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><style>{base_css}</style></head><body>
+    ctas_map = dict(platform_ctas or {})
+    if "tiktok" not in ctas_map:
+        ctas_map["tiktok"] = cta_text or DEFAULT_GOLD_CTA_ROTATIONS["tiktok"][0]
+    if "facebook" not in ctas_map:
+        ctas_map["facebook"] = DEFAULT_GOLD_CTA_ROTATIONS["facebook"][0]
+
+    def _make_slide3(plat: str) -> str:
+        c_txt = html.escape(ctas_map[plat])
+        if plat == "facebook":
+            row_cls = "follow-row-fb"
+            hint_txt = "↙ Theo dõi trang ở góc dưới để cập nhật mỗi ngày"
+        else:
+            row_cls = "follow-row-tiktok"
+            hint_txt = "Cập nhật mỗi ngày  •  Bấm dấu + bên phải ➔"
+        return f"""<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><style>{base_css}</style></head><body>
       <div class="live-badge">● VÀNG NHẪN 9999 LÚC {hh_mm} - {dd_mm}</div>
       <div class="card">
         <div class="gold-label">BẢNG GIÁ VÀNG NHẪN 9999</div>
@@ -766,14 +960,29 @@ def _build_gold_slides_html(gold_data: dict[str, Any], font_uri: str) -> list[st
           <tbody>{ring_rows_html}</tbody>
         </table>
       </div>
-      <div class="cta-box">Theo bạn giá vàng chiều nay TĂNG tiếp hay HẠ NHIỆT? Bình luận ngay bên dưới nhé!</div>
+      <div class="cta-box">
+        <div>{c_txt}</div>
+        <div class="{row_cls}">
+          <div class="follow-hint">{hint_txt}</div>
+        </div>
+      </div>
     </body></html>"""
 
-    return [slide1, slide2, slide3]
+    return {
+        "slide1": slide1,
+        "slide2": slide2,
+        "slide3": {"tiktok": _make_slide3("tiktok"), "facebook": _make_slide3("facebook")},
+    }
 
 
-def render_gold_slides(gold_data: dict[str, Any], out_dir: Path) -> list[Path]:
-    """Render 3 crisp 1080x1920 PNG slides via headless Playwright Chromium."""
+def render_gold_slides(
+    gold_data: dict[str, Any],
+    out_dir: Path,
+    platform_ctas: dict[str, str] | None = None,
+    export_platforms: list[str] | None = None,
+    cta_text: str = "",
+) -> dict[str, Any]:
+    """Render shared slide1 & slide2 plus platform-specific slide3_tiktok.png & slide3_fb.png."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -783,23 +992,37 @@ def render_gold_slides(gold_data: dict[str, Any], out_dir: Path) -> list[Path]:
 
     font_path = FONTS_DIR / "BeVietnamPro-ExtraBold.ttf"
     font_uri = font_path.resolve().as_uri() if font_path.exists() else ""
-    slides_html = _build_gold_slides_html(gold_data, font_uri=font_uri)
+    slides_html = _build_gold_slides_html(
+        gold_data,
+        font_uri=font_uri,
+        cta_text=cta_text,
+        platform_ctas=platform_ctas,
+    )
+    active_plats = export_platforms or ["tiktok", "facebook"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths: list[Path] = []
+    result: dict[str, Any] = {"slide3": {}}
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1080, "height": 1920}, device_scale_factor=1)
-            for idx, slide_html in enumerate(slides_html, start=1):
-                img_path = out_dir / f"gold_slide_{idx}.png"
-                page.set_content(slide_html, wait_until="load")
+            for key, filename in (("slide1", "gold_slide_1.png"), ("slide2", "gold_slide_2.png")):
+                img_path = out_dir / filename
+                page.set_content(slides_html[key], wait_until="load")
                 page.wait_for_timeout(120)
                 page.screenshot(path=str(img_path), type="png")
-                paths.append(img_path)
+                result[key] = img_path
+
+            slide3_names = {"tiktok": "slide3_tiktok.png", "facebook": "slide3_fb.png"}
+            for plat in active_plats:
+                img_path = out_dir / slide3_names[plat]
+                page.set_content(slides_html["slide3"][plat], wait_until="load")
+                page.wait_for_timeout(120)
+                page.screenshot(path=str(img_path), type="png")
+                result["slide3"][plat] = img_path
         finally:
             browser.close()
-    return paths
+    return result
 
 
 def _render_gold_mp4(
@@ -809,6 +1032,7 @@ def _render_gold_mp4(
     output_mp4: Path,
     voice_dur: float,
     cfg: dict,
+    slide_durations: list[float] | None = None,
 ) -> None:
     video_cfg = cfg.get("video", {})
     width = int(video_cfg.get("width", 1080))
@@ -817,15 +1041,30 @@ def _render_gold_mp4(
     music_vol = float(video_cfg.get("music_volume", 0.11))
 
     total_dur = voice_dur + 0.4
-    seg_dur = total_dur / max(1, len(slide_paths))
-    seg_frames = max(30, int(math.ceil(seg_dur * fps)))
+    total_frames = max(90, int(round(total_dur * fps)))
+
+    if slide_durations and len(slide_durations) == len(slide_paths):
+        slide_frames_list: list[int] = []
+        used_frames = 0
+        for idx, dur in enumerate(slide_durations):
+            if idx < len(slide_durations) - 1:
+                f_cnt = max(15, int(round(float(dur) * fps)))
+                slide_frames_list.append(f_cnt)
+                used_frames += f_cnt
+            else:
+                slide_frames_list.append(max(15, total_frames - used_frames))
+    else:
+        seg_dur = total_dur / max(1, len(slide_paths))
+        seg_frames = max(30, int(math.ceil(seg_dur * fps)))
+        slide_frames_list = [seg_frames] * len(slide_paths)
 
     input_args: list[str] = []
     filter_parts: list[str] = []
     seg_labels: list[str] = []
-    for idx, sp in enumerate(slide_paths):
+    for idx, (sp, seg_frames) in enumerate(zip(slide_paths, slide_frames_list)):
         input_args.extend(["-i", _rel_posix(sp)])
-        zoom_expr = f"1.00+0.03*(on/{seg_frames})" if idx % 2 == 0 else f"1.03-0.03*(on/{seg_frames})"
+        denom = max(1, seg_frames - 1)
+        zoom_expr = f"1.00+0.03*(on/{denom})" if idx % 2 == 0 else f"1.03-0.03*(on/{denom})"
         filter_parts.append(
             f"[{idx}:v]scale={width}:{height},zoompan=z='{zoom_expr}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':"
             f"d={seg_frames}:s={width}x{height}:fps={fps},setsar=1[vseg{idx}]"
@@ -892,20 +1131,19 @@ def build_gold_video_package(
     out_base_dir: Path = OUT_DIR,
     save_slides_preview_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Build output/YYYY-MM-DD/HHMM_gia_vang/ (video.mp4 + caption.txt) with natural HoaiMyNeural voice."""
+    """Build output/YYYY-MM-DD/HHMM_gia_vang/ with video_tiktok.mp4 + video_fb.mp4 & captions using shared body TTS."""
     config = cfg or load_config()
     check_ffmpeg_tools()
 
     gold = gold_data or fetch_realtime_gold_prices()
-    script_pkg = build_gold_script_package(gold)
+    script_pkg = build_gold_script_package(gold, cfg=config)
+    active_platforms = resolve_export_platforms(config)
 
     now_vn = _utc_now().astimezone(VN_TZ)
     day_folder = now_vn.strftime("%Y-%m-%d")
     hhmm_folder = f"{now_vn.strftime('%H%M')}_gia_vang"
     out_dir = out_base_dir / day_folder / hhmm_folder
     out_dir.mkdir(parents=True, exist_ok=True)
-    output_mp4 = out_dir / "video.mp4"
-    caption_path = out_dir / "caption.txt"
 
     voice_cfg = config.get("voice", {})
     voice = voice_cfg.get("gold") or voice_cfg.get("huong_b") or "vi-VN-HoaiMyNeural"
@@ -913,45 +1151,98 @@ def build_gold_video_package(
     sentence_pause = float(voice_cfg.get("sentence_pause_sec", 0.28))
     cta_pause = float(voice_cfg.get("cta_pause_sec", 0.45))
 
+    body_parts = list(script_pkg["body_parts"])
+    body_parts[-1]["pause_after"] = cta_pause
+    platform_ctas = {
+        plat: {
+            "display_text": script_pkg["platforms"][plat]["cta"],
+            "tts_text": script_pkg["platforms"][plat]["cta_tts_text"],
+        }
+        for plat in active_platforms
+    }
+
     job_temp = TEMP_DIR / f"gold_{int(time.time())}"
     job_temp.mkdir(parents=True, exist_ok=True)
     try:
-        voice_path = job_temp / "voice.mp3"
-        ass_path = job_temp / "subs.ass"
-        voice_dur = asyncio.run(
-            generate_voice_and_ass(
-                script_pkg["tts_text"],
+        tts_bundle = asyncio.run(
+            synthesize_shared_body_and_platform_ctas(
+                body_parts=body_parts,
+                platform_ctas=platform_ctas,
                 voice=voice,
                 rate=rate,
-                audio_path=voice_path,
-                ass_path=ass_path,
+                work_dir=job_temp,
                 banner_title="",
                 cfg=config,
-                cta_text=script_pkg["cta"],
                 sentence_pause_sec=sentence_pause,
                 cta_pause_sec=cta_pause,
-                review_studio_filter=False,
-                subtitle_text=script_pkg.get("display_text", ""),
+                apply_platform_badge=False,
             )
         )
-        slide_paths = render_gold_slides(gold, job_temp)
+        body_durs = list(tts_bundle["body_part_durations"])
+        slide_assets = render_gold_slides(
+            gold,
+            job_temp,
+            platform_ctas={p: script_pkg["platforms"][p]["cta"] for p in active_platforms},
+            export_platforms=active_platforms,
+        )
         if save_slides_preview_dir is not None:
             save_slides_preview_dir.mkdir(parents=True, exist_ok=True)
-            for sp in slide_paths:
-                shutil.copy2(sp, save_slides_preview_dir / sp.name)
+            shutil.copy2(slide_assets["slide1"], save_slides_preview_dir / slide_assets["slide1"].name)
+            shutil.copy2(slide_assets["slide2"], save_slides_preview_dir / slide_assets["slide2"].name)
+            for plat, p3 in slide_assets["slide3"].items():
+                shutil.copy2(p3, save_slides_preview_dir / p3.name)
 
-        _render_gold_mp4(slide_paths, voice_path, ass_path, output_mp4, voice_dur, config)
-        if not output_mp4.exists() or output_mp4.stat().st_size < 10_000:
-            raise RuntimeError("File video giá vàng không hợp lệ hoặc quá nhỏ.")
-        caption_path.write_text(script_pkg["caption_txt"], encoding="utf-8")
+        platform_results: dict[str, dict[str, Any]] = {}
+        for plat in active_platforms:
+            mp4_name, cap_name = PLATFORM_OUTPUT_FILES[plat]
+            out_mp4 = out_dir / mp4_name
+            out_cap = out_dir / cap_name
+            p_tts = tts_bundle["platforms"][plat]
+            p_slide_durs = list(p_tts["slide_durations"])
+            p_voice_dur = float(p_tts["voice_dur"])
+
+            logger.info(
+                f"  [*] Đồng bộ Slide [{plat.upper()}]: "
+                f"Slide 1={p_slide_durs[0]:.2f}s (part1={body_durs[0]:.2f}s) | "
+                f"Slide 2={p_slide_durs[1]:.2f}s (part2={body_durs[1]:.2f}s) | "
+                f"Slide 3={p_slide_durs[2]:.2f}s (part3_ring={body_durs[2]:.2f}s + cta={p_tts['cta_dur']:.2f}s)"
+            )
+            slide_list = [slide_assets["slide1"], slide_assets["slide2"], slide_assets["slide3"][plat]]
+            _render_gold_mp4(
+                slide_list,
+                p_tts["voice_path"],
+                p_tts["ass_path"],
+                out_mp4,
+                p_voice_dur,
+                config,
+                slide_durations=p_slide_durs,
+            )
+            if not out_mp4.exists() or out_mp4.stat().st_size < 10_000:
+                raise RuntimeError(f"File {mp4_name} đầu ra không hợp lệ hoặc quá nhỏ.")
+            out_cap.write_text(script_pkg["platforms"][plat]["caption_txt"], encoding="utf-8")
+            platform_results[plat] = {
+                "video_path": out_mp4,
+                "caption_path": out_cap,
+                "voice_dur": p_voice_dur,
+                "slide_durations": p_slide_durs,
+            }
     finally:
         shutil.rmtree(job_temp, ignore_errors=True)
 
+    primary_plat = active_platforms[0]
+    primary_res = platform_results[primary_plat]
     return {
         "out_dir": out_dir,
-        "video_path": output_mp4,
-        "caption_path": caption_path,
+        "platforms": platform_results,
+        "video_path": primary_res["video_path"],
+        "caption_path": primary_res["caption_path"],
+        "video_tiktok_path": platform_results.get("tiktok", {}).get("video_path"),
+        "caption_tiktok_path": platform_results.get("tiktok", {}).get("caption_path"),
+        "video_fb_path": platform_results.get("facebook", {}).get("video_path"),
+        "caption_fb_path": platform_results.get("facebook", {}).get("caption_path"),
         "gold": gold,
         "script": script_pkg,
-        "voice_dur": voice_dur,
+        "voice_dur": primary_res["voice_dur"],
+        "part_audio_durations": body_durs,
+        "slide_durations": primary_res["slide_durations"],
     }

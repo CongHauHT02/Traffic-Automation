@@ -1,6 +1,7 @@
 {
   "profile": "auto",
   "script_mode": "extractive",
+  "export_platforms": ["tiktok", "facebook"],
   "video_count": 3,
   "mix_ratio": {
     "huong_a": 1,
@@ -99,5 +100,31 @@
     "font_file": "BeVietnamPro-ExtraBold.ttf",
     "pexels_api_key": "",
     "pixabay_api_key": ""
+  },
+  "cta": {
+    "tiktok": {
+      "gold_rotation": [
+        "Bấm dấu cộng bên cạnh để cập nhật nhanh giá vàng mỗi ngày, theo bạn chiều nay tăng tiếp hay hạ nhiệt?",
+        "Lưu kênh để không bỏ lỡ biến động thị trường sớm nhất, tầm giá này bạn chọn mua hay chờ thêm?",
+        "Hẹn gặp bạn ở bản tin cập nhật tiếp theo, góc nhìn của bạn về nhịp giá hôm nay thế nào?"
+      ],
+      "news_prefixes": [
+        "Bấm dấu cộng kế bên để đón tin nóng mỗi ngày",
+        "Lưu kênh để cập nhật nhanh chuyện đang hot mỗi ngày"
+      ],
+      "caption_footer": "Lưu kênh để cập nhật tin mới mỗi ngày!"
+    },
+    "facebook": {
+      "gold_rotation": [
+        "Nhấn theo dõi trang bên dưới để cập nhật nhanh giá vàng mỗi ngày, theo bạn chiều nay tăng tiếp hay hạ nhiệt?",
+        "Đừng bỏ lỡ biến động thị trường sớm nhất trên trang mỗi ngày nhé, tầm giá này bạn chọn mua hay chờ thêm?",
+        "Hẹn gặp bạn ở bản tin tiếp theo trên trang, góc nhìn của bạn về nhịp giá hôm nay thế nào?"
+      ],
+      "news_prefixes": [
+        "Nhấn theo dõi trang bên dưới để đón tin nóng mỗi ngày",
+        "Theo dõi trang để cập nhật nhanh chuyện đang hot mỗi ngày"
+      ],
+      "caption_footer": "Theo dõi trang để cập nhật bản tin mới mỗi ngày!"
+    }
   }
 }

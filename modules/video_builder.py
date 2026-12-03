@@ -22,7 +22,7 @@ from urllib.parse import quote_plus
 import edge_tts
 import requests
 
-from modules import BASE_DIR, get_logger, load_config
+from modules import BASE_DIR, PLATFORM_OUTPUT_FILES, get_logger, load_config, resolve_export_platforms
 
 TEMP_DIR = BASE_DIR / "temp"
 FONTS_DIR = BASE_DIR / "assets" / "fonts"
@@ -340,7 +340,7 @@ def _align_chunks_to_events(
                     anchors[w_idx] = (wb_tokens[k][1], wb_tokens[k][2])
                     wb_idx = k + 1
                     break
-        speech_end = max(0.5, voice_dur - 0.35)
+        speech_end = max(0.5, voice_dur - 0.04)
         timings = _interpolate_missing_words(flat_words, anchors, speech_end)
     elif sb_events:
         # Align each SentenceBoundary slice accurately to flat_words so per-sentence timing never drifts
@@ -365,18 +365,18 @@ def _align_chunks_to_events(
         if word_cursor < len(flat_words):
             t_tail = timings[word_cursor - 1][1] if word_cursor > 0 else 0.0
             timings[word_cursor:] = _distribute_words_in_span(
-                flat_words[word_cursor:], t_tail, max(t_tail + 0.5, voice_dur - 0.2)
+                flat_words[word_cursor:], t_tail, max(t_tail + 0.5, voice_dur - 0.04)
             )
     else:
-        speech_end = max(0.5, voice_dur - 0.35)
+        speech_end = max(0.5, voice_dur - 0.04)
         timings = _interpolate_missing_words(flat_words, anchors, speech_end)
 
-    speech_end = max(0.5, voice_dur - 0.35)
+    speech_end = max(0.5, voice_dur - 0.04)
     # Guarantee 100% trailing CTA coverage up to speech_end if trailing anchors drifted or ended early
-    if timings and timings[-1][1] < speech_end - 0.9:
+    if timings and timings[-1][1] < speech_end - 0.6:
         last_true_anchor = -1
         for idx in range(len(anchors) - 1, -1, -1):
-            if anchors[idx] is not None and anchors[idx][1] <= speech_end - 0.8:
+            if anchors[idx] is not None and anchors[idx][1] <= speech_end - 0.5:
                 last_true_anchor = idx
                 break
         tail_from = last_true_anchor + 1 if last_true_anchor >= 0 and last_true_anchor < len(flat_words) - 3 else max(0, int(len(flat_words) * 0.78))
@@ -406,9 +406,35 @@ def build_ass_subtitles(
     font_name: str = "Be Vietnam Pro ExtraBold",
     words_per_line: int = 4,
     subtitle_text: str = "",
+    show_follow_badge: bool = False,
+    follow_badge_text: str = "",
+    badge_platform: str = "",
 ) -> None:
-    """Write ASS with TopHook header box (MarginV=195) and clause-clean centered subtitles (MarginL=90, MarginR=90, MarginV=330)."""
+    """Write ASS with TopHook header box (MarginV=195), clause-clean subtitles (MarginV=330), and optional platform-specific final-4s FollowBadge."""
     # Style TopHook: BorderStyle=3 uses OutlineColour as background box color (&H101818B8 = rich crimson badge)
+    plat = (badge_platform or "").strip().lower()
+    active_badge = show_follow_badge or bool(plat)
+    resolved_badge_text = follow_badge_text.strip()
+    if active_badge and not resolved_badge_text:
+        resolved_badge_text = (
+            "↙ Theo dõi trang đón tin mỗi ngày" if plat == "facebook" else "Đón tin mới mỗi ngày ➔"
+        )
+
+    badge_style_line = ""
+    if active_badge and resolved_badge_text:
+        if plat == "facebook":
+            # Bottom-left above subtitles (MarginV=485) & above Facebook bottom 420px Page Name bar
+            badge_style_line = (
+                f"Style: FollowBadge,{font_name},28,&H00FFFFFF,&H00FFFFFF,&H550F172A,&H550F172A,"
+                "0,0,0,0,100,100,0,0,3,13,0,1,36,30,485,1\n"
+            )
+        else:
+            # Middle-right pointing cleanly at TikTok '+' follow icon without covering avatar
+            badge_style_line = (
+                f"Style: FollowBadge,{font_name},30,&H00FFFFFF,&H00FFFFFF,&H550F172A,&H550F172A,"
+                "0,0,0,0,100,100,0,0,3,14,0,6,30,110,0,1\n"
+            )
+
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -419,17 +445,27 @@ WrapStyle: 2
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{font_name},62,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,5,2,2,90,90,330,1
 Style: TopHook,{font_name},{banner_font_size},&H00FFFFFF,&H00FFFFFF,&H101818B8,&H80000000,0,0,0,0,100,100,0,0,3,16,0,8,90,90,195,1
-
+{badge_style_line}
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     cues = _align_chunks_to_events(tts_text, events, voice_dur, max_words=words_per_line, subtitle_text=subtitle_text)
+    if cues:
+        # Ensure the final subtitle cue always stays visible until the very last syllable of the CTA finishes
+        cues[-1]["end"] = max(cues[-1]["end"], min(total_dur - 0.05, voice_dur))
 
     lines: list[str] = []
     if banner_title.strip():
         safe_banner = banner_title.replace("{", "").replace("}", "").strip()
         lines.append(
             f"Dialogue: 1,{_fmt_ass_time(0.0)},{_fmt_ass_time(total_dur)},TopHook,,0,0,0,,{safe_banner}"
+        )
+
+    if active_badge and resolved_badge_text:
+        badge_start = max(0.0, total_dur - 4.0)
+        safe_badge = resolved_badge_text.replace("{", "").replace("}", "").strip()
+        lines.append(
+            f"Dialogue: 2,{_fmt_ass_time(badge_start)},{_fmt_ass_time(total_dur)},FollowBadge,,0,0,0,,{{\\fad(250,0)}}{safe_badge}"
         )
 
     for idx, cue in enumerate(cues):
@@ -541,6 +577,7 @@ def _stitch_sentence_wavs_with_pauses(
     else:
         filter_graph = f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1[aout]"
 
+    codec_args = ["-c:a", "pcm_s16le"] if audio_path.suffix.lower() == ".wav" else ["-b:a", "192k"]
     subprocess.run(
         [
             "ffmpeg",
@@ -552,8 +589,7 @@ def _stitch_sentence_wavs_with_pauses(
             "[aout]",
             "-ar",
             "48000",
-            "-b:a",
-            "192k",
+            *codec_args,
             str(audio_path),
         ],
         check=True,
@@ -579,6 +615,7 @@ def _apply_full_clip_review_fx(
     old_dur = get_media_duration(raw_audio)
     filters: list[str] = [post_af]
 
+    codec_args = ["-c:a", "pcm_s16le"] if out_mp3.suffix.lower() == ".wav" else ["-b:a", "192k"]
     subprocess.run(
         [
             "ffmpeg",
@@ -589,8 +626,7 @@ def _apply_full_clip_review_fx(
             ",".join(filters),
             "-ar",
             "48000",
-            "-b:a",
-            "192k",
+            *codec_args,
             str(out_mp3),
         ],
         check=True,
@@ -998,44 +1034,36 @@ def reset_edge_tts_circuit() -> None:
     _EDGE_TTS_CIRCUIT_OPEN = False
 
 
-async def generate_voice_and_ass(
-    tts_text: str,
+async def _synthesize_audio_clip(
+    safe_text: str,
     voice: str,
     rate: str,
     audio_path: Path,
-    ass_path: Path,
-    banner_title: str = "",
-    banner_font_size: int = 46,
-    font_name: str = "Be Vietnam Pro ExtraBold",
-    cfg: dict | None = None,
+    config: dict,
     cta_text: str = "",
     sentence_pause_sec: float = 0.28,
     cta_pause_sec: float = 0.45,
-    review_studio_filter: bool | None = None,
-    subtitle_text: str = "",
-) -> float:
-    """Synthesize natural Vietnamese voice cleanly: (1) GPU VieNeu/F5 clone -> (2) Viettel/FPT free API -> (3) edge-tts. Fails cleanly instead of using robotic fallbacks."""
+    use_review_fx: bool = False,
+) -> list[dict]:
+    """Synthesize a single TTS clip via (1) GPU clone -> (2) Viettel/FPT -> (3) edge-tts with 1006 backoff."""
     global _EDGE_TTS_CIRCUIT_OPEN
 
-    config = cfg or {}
-    voice_cfg = config.get("voice", {}) if isinstance(config.get("voice"), dict) else {}
-    use_review_fx = False if review_studio_filter is None else bool(review_studio_filter) and False
-
-    safe_text = re.sub(r"[\"'‘’“”<>]", "", tts_text or "")
-    safe_text = re.sub(r"\s+", " ", safe_text).strip()
     sentences = _split_sentences_clean(safe_text)
     cta_start_idx = _resolve_cta_start_index(sentences, cta_text=cta_text)
-
     alt_voice = "vi-VN-HoaiMyNeural"
     events: list[dict] = []
     synthesized = False
 
-    # Optional GPU Voice Cloning via assets/voice_sample.wav (VieNeu-TTS / F5-TTS Vietnamese)
-    raw_clone_rel = str(voice_cfg.get("clone_sample_path", "assets/voice_sample.wav") or "assets/voice_sample.wav")
+    raw_clone_rel = str(
+        (config.get("voice", {}) if isinstance(config.get("voice"), dict) else {}).get(
+            "clone_sample_path", "assets/voice_sample.wav"
+        )
+        or "assets/voice_sample.wav"
+    )
     clone_sample = Path(raw_clone_rel)
     if not clone_sample.is_absolute():
         clone_sample = BASE_DIR / clone_sample
-    clone_require_gpu = bool(voice_cfg.get("clone_require_gpu", True))
+    clone_require_gpu = bool((config.get("voice", {}) or {}).get("clone_require_gpu", True))
     if clone_sample.exists() and clone_sample.stat().st_size > 10_000:
         if not clone_require_gpu or _has_gpu_for_voice_clone():
             try:
@@ -1043,7 +1071,7 @@ async def generate_voice_and_ass(
                     safe_text,
                     audio_path,
                     sample_path=clone_sample,
-                    sample_text=str(voice_cfg.get("clone_sample_text", "") or ""),
+                    sample_text=str((config.get("voice", {}) or {}).get("clone_sample_text", "") or ""),
                     cta_start_idx=cta_start_idx,
                     sentence_pause_sec=sentence_pause_sec,
                     cta_pause_sec=cta_pause_sec,
@@ -1052,7 +1080,7 @@ async def generate_voice_and_ass(
                     logger.info(f"  [*] Đã dùng giọng clone offline từ '{clone_sample.name}'.")
                     synthesized = True
             except Exception as exc:
-                logger.warning(f"  [!] Không thể clone giọng từ '{clone_sample.name}' ({exc}), chuyển về edge-tts NamMinhNeural.")
+                logger.warning(f"  [!] Không thể clone giọng từ '{clone_sample.name}' ({exc}), chuyển về edge-tts.")
                 audio_path.unlink(missing_ok=True)
         else:
             logger.info("  [*] Phát hiện voice_sample.wav nhưng máy không có GPU CUDA -> dùng edge-tts + EQ Review Phim.")
@@ -1100,11 +1128,12 @@ async def generate_voice_and_ass(
 
     if not synthesized and not _EDGE_TTS_CIRCUIT_OPEN:
         last_exc: Exception | None = None
-        raw_edge_mp3 = audio_path.parent / "edge_raw_tmp.mp3"
+        raw_edge_mp3 = audio_path.parent / f"{audio_path.stem}_edge_raw_tmp.mp3"
         attempts = [
             (voice, "WordBoundary", 0.0),
-            (voice, "SentenceBoundary", 2.0),
-            (alt_voice, "WordBoundary", 4.0),
+            (voice, "SentenceBoundary", 2.5),
+            (voice, "WordBoundary", 5.0),
+            (alt_voice, "SentenceBoundary", 8.0),
         ]
 
         for active_voice, boundary_mode, delay_sec in attempts:
@@ -1120,9 +1149,9 @@ async def generate_voice_and_ass(
                         active_voice,
                         rate=rate,
                         boundary=boundary_mode,
-                        connect_timeout=8,
-                        receive_timeout=35,
-                        max_retries=1,
+                        connect_timeout=10,
+                        receive_timeout=40,
+                        max_retries=2,
                     )
                     with open(raw_edge_mp3, "wb") as f:
                         async for chunk in communicate.stream():
@@ -1138,7 +1167,7 @@ async def generate_voice_and_ass(
                                     )
                     return local_events
 
-                events = await asyncio.wait_for(_fetch_tts(), timeout=45.0)
+                events = await asyncio.wait_for(_fetch_tts(), timeout=50.0)
                 if raw_edge_mp3.exists() and raw_edge_mp3.stat().st_size > 1000:
                     if active_voice != voice:
                         logger.warning(f"  [*] Đã tự chuyển dự phòng sang giọng '{active_voice}'.")
@@ -1167,7 +1196,7 @@ async def generate_voice_and_ass(
         if last_exc is not None:
             _EDGE_TTS_CIRCUIT_OPEN = True
             logger.error(
-                "  [!] edge-tts lỗi liên tiếp 3 lần (bị mạng/server 1006 chặn). Không dùng giọng robot thay thế."
+                "  [!] edge-tts lỗi liên tiếp 4 lần (bị mạng/server 1006 chặn). Không dùng giọng robot thay thế."
             )
 
     if not synthesized:
@@ -1176,6 +1205,392 @@ async def generate_voice_and_ass(
             "(2) chưa cấu hình key Viettel AI / FPT.AI trong config/tts_secrets.json, và (3) edge-tts bị lỗi 1006/kết nối. "
             "Hãy gắn key Viettel/FPT miễn phí, thêm voice_sample.wav trên PC GPU hoặc đổi sang mạng/4G không chặn Microsoft Edge TTS."
         )
+    return events
+
+
+def _normalize_events_to_sentences(safe_text: str, raw_events: list[dict], clip_dur: float) -> list[dict]:
+    """Ensure a clip's event list consists of sentence-level events matching _split_sentences_clean(safe_text)."""
+    sentences = _split_sentences_clean(safe_text)
+    if not sentences:
+        return []
+    sb = [ev for ev in raw_events if len((ev.get("text") or "").split()) > 1]
+    if len(sb) == len(sentences):
+        return sb
+    # Project proportionally by character weights across [0, clip_dur] (using wb bounds if available)
+    t_start = raw_events[0]["start"] if raw_events else 0.0
+    t_end = max(clip_dur, raw_events[-1]["end"]) if raw_events else clip_dur
+    weights = [max(1, len(s)) for s in sentences]
+    tot = max(1, sum(weights))
+    out: list[dict] = []
+    cur = t_start
+    for idx, (sent, w) in enumerate(zip(sentences, weights)):
+        span = (t_end - t_start) * (w / tot)
+        nxt = t_end if idx == len(sentences) - 1 else cur + span
+        out.append({"start": cur, "end": max(nxt, cur + 0.15), "text": sent})
+        cur = nxt
+    return out
+
+
+async def generate_segmented_voice_and_ass(
+    parts: list[dict[str, Any]],
+    voice: str,
+    rate: str,
+    audio_path: Path,
+    ass_path: Path,
+    banner_title: str = "",
+    banner_font_size: int = 46,
+    font_name: str = "Be Vietnam Pro ExtraBold",
+    cfg: dict | None = None,
+    sentence_pause_sec: float = 0.28,
+    cta_pause_sec: float = 0.45,
+    show_follow_badge: bool = False,
+) -> dict[str, Any]:
+    """
+    Synthesize multiple named TTS parts sequentially, measure each part's exact duration via ffprobe,
+    concatenate them cleanly with inter-part pauses, and build synced ASS subtitles.
+    """
+    config = cfg or {}
+    part_mp3s: list[Path] = []
+    part_audio_durs: list[float] = []
+    part_pauses: list[float] = []
+    combined_events: list[dict] = []
+    tts_segments: list[str] = []
+    disp_segments: list[str] = []
+    cursor = 0.0
+
+    for idx, part in enumerate(parts):
+        if idx > 0:
+            await asyncio.sleep(0.9)
+        raw_tts = re.sub(r"[\"'‘’“”<>]", "", str(part.get("tts_text", "")))
+        safe_part_tts = re.sub(r"\s+", " ", raw_tts).strip()
+        raw_disp = re.sub(r"[\"'‘’“”<>]", "", str(part.get("display_text", "") or safe_part_tts))
+        safe_part_disp = re.sub(r"\s+", " ", raw_disp).strip()
+        part_cta = str(part.get("cta_text", "") or "")
+        pause_after = float(part.get("pause_after", sentence_pause_sec)) if idx < len(parts) - 1 else 0.0
+
+        part_mp3 = audio_path.parent / f"{audio_path.stem}_part_{idx + 1}.mp3"
+        raw_events = await _synthesize_audio_clip(
+            safe_text=safe_part_tts,
+            voice=voice,
+            rate=rate,
+            audio_path=part_mp3,
+            config=config,
+            cta_text=part_cta,
+            sentence_pause_sec=sentence_pause_sec,
+            cta_pause_sec=cta_pause_sec,
+        )
+        p_dur = get_media_duration(part_mp3)
+        norm_events = _normalize_events_to_sentences(safe_part_tts, raw_events, p_dur)
+        for ev in norm_events:
+            combined_events.append(
+                {"start": ev["start"] + cursor, "end": ev["end"] + cursor, "text": ev["text"]}
+            )
+
+        part_mp3s.append(part_mp3)
+        part_audio_durs.append(p_dur)
+        part_pauses.append(pause_after)
+        tts_segments.append(safe_part_tts)
+        disp_segments.append(safe_part_disp)
+        cursor += p_dur + pause_after
+
+    # Stitch all parts + inter-part pauses into audio_path cleanly
+    input_args: list[str] = []
+    concat_labels: list[str] = []
+    in_idx = 0
+    for idx, (mp3_p, p_pause) in enumerate(zip(part_mp3s, part_pauses)):
+        input_args.extend(["-i", str(mp3_p)])
+        concat_labels.append(f"[{in_idx}:a]")
+        in_idx += 1
+        if idx < len(part_mp3s) - 1 and p_pause > 0.01:
+            input_args.extend(["-f", "lavfi", "-t", f"{p_pause:.2f}", "-i", "anullsrc=r=48000:cl=mono"])
+            concat_labels.append(f"[{in_idx}:a]")
+            in_idx += 1
+
+    filter_graph = f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1[aout]"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            *input_args,
+            "-filter_complex",
+            filter_graph,
+            "-map",
+            "[aout]",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-b:a",
+            "192k",
+            str(audio_path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=45,
+    )
+    for mp3_p in part_mp3s:
+        mp3_p.unlink(missing_ok=True)
+
+    voice_dur = get_media_duration(audio_path)
+    total_dur = voice_dur + 0.4
+
+    # Slide durations: slides 1 & 2 switch right as the next part begins speaking; final slide covers remaining time
+    slide_durations: list[float] = []
+    acc = 0.0
+    for idx, (p_dur, p_pause) in enumerate(zip(part_audio_durs, part_pauses)):
+        if idx < len(part_audio_durs) - 1:
+            d = p_dur + p_pause
+            slide_durations.append(d)
+            acc += d
+        else:
+            slide_durations.append(max(0.5, total_dur - acc))
+
+    combined_tts = " ".join(tts_segments).strip()
+    combined_disp = " ".join(disp_segments).strip()
+    build_ass_subtitles(
+        tts_text=combined_tts,
+        events=combined_events,
+        ass_path=ass_path,
+        voice_dur=voice_dur,
+        total_dur=total_dur,
+        banner_title=banner_title,
+        banner_font_size=banner_font_size,
+        font_name=font_name,
+        words_per_line=4,
+        subtitle_text=combined_disp,
+        show_follow_badge=show_follow_badge,
+    )
+    return {
+        "voice_dur": voice_dur,
+        "total_dur": total_dur,
+        "part_audio_durations": part_audio_durs,
+        "slide_durations": slide_durations,
+        "events": combined_events,
+    }
+
+
+async def synthesize_shared_body_and_platform_ctas(
+    body_parts: list[dict[str, Any]],
+    platform_ctas: dict[str, dict[str, str]],
+    voice: str,
+    rate: str,
+    work_dir: Path,
+    banner_title: str = "",
+    banner_font_size: int = 46,
+    font_name: str = "Be Vietnam Pro ExtraBold",
+    cfg: dict | None = None,
+    sentence_pause_sec: float = 0.28,
+    cta_pause_sec: float = 0.45,
+    apply_platform_badge: bool = False,
+) -> dict[str, Any]:
+    """
+    Synthesize shared body audio parts ONCE (as uncompressed WAV for sample-accurate timing),
+    then synthesize ONLY each platform's short CTA, stitch per-platform MP3s, and build synced ASS files.
+    """
+    config = cfg or {}
+    work_dir.mkdir(parents=True, exist_ok=True)
+    body_wavs: list[Path] = []
+    cta_wavs: list[Path] = []
+    body_durs: list[float] = []
+    body_pauses: list[float] = []
+    body_events: list[dict] = []
+    body_tts_segs: list[str] = []
+    body_disp_segs: list[str] = []
+    body_cursor = 0.0
+
+    try:
+        # 1) Synthesize shared body parts ONCE
+        for idx, part in enumerate(body_parts):
+            if idx > 0:
+                await asyncio.sleep(0.9)
+            raw_tts = re.sub(r"[\"'‘’“”<>]", "", str(part.get("tts_text", "")))
+            safe_part_tts = re.sub(r"\s+", " ", raw_tts).strip()
+            raw_disp = re.sub(r"[\"'‘’“”<>]", "", str(part.get("display_text", "") or safe_part_tts))
+            safe_part_disp = re.sub(r"\s+", " ", raw_disp).strip()
+            pause_after = float(part.get("pause_after", cta_pause_sec if idx == len(body_parts) - 1 else sentence_pause_sec))
+
+            part_wav = work_dir / f"shared_body_{idx + 1}.wav"
+            raw_ev = await _synthesize_audio_clip(
+                safe_text=safe_part_tts,
+                voice=voice,
+                rate=rate,
+                audio_path=part_wav,
+                config=config,
+                cta_text="",
+                sentence_pause_sec=sentence_pause_sec,
+                cta_pause_sec=cta_pause_sec,
+            )
+            p_dur = get_media_duration(part_wav)
+            norm_ev = _normalize_events_to_sentences(safe_part_tts, raw_ev, p_dur)
+            for ev in norm_ev:
+                body_events.append(
+                    {"start": ev["start"] + body_cursor, "end": ev["end"] + body_cursor, "text": ev["text"]}
+                )
+
+            body_wavs.append(part_wav)
+            body_durs.append(p_dur)
+            body_pauses.append(pause_after)
+            body_tts_segs.append(safe_part_tts)
+            body_disp_segs.append(safe_part_disp)
+            body_cursor += p_dur + pause_after
+
+        # 2) Synthesize ONLY the short CTA for each target platform and stitch with shared body WAVs
+        platform_outputs: dict[str, dict[str, Any]] = {}
+        for plat, cta_info in platform_ctas.items():
+            await asyncio.sleep(0.9)
+            raw_cta_tts = re.sub(r"[\"'‘’“”<>]", "", str(cta_info.get("tts_text", "")))
+            safe_cta_tts = re.sub(r"\s+", " ", raw_cta_tts).strip()
+            raw_cta_disp = re.sub(r"[\"'‘’“”<>]", "", str(cta_info.get("display_text", "") or safe_cta_tts))
+            safe_cta_disp = re.sub(r"\s+", " ", raw_cta_disp).strip()
+
+            cta_wav = work_dir / f"cta_{plat}.wav"
+            raw_cta_ev = await _synthesize_audio_clip(
+                safe_text=safe_cta_tts,
+                voice=voice,
+                rate=rate,
+                audio_path=cta_wav,
+                config=config,
+                cta_text=safe_cta_tts,
+                sentence_pause_sec=sentence_pause_sec,
+                cta_pause_sec=cta_pause_sec,
+            )
+            cta_wavs.append(cta_wav)
+            cta_dur = get_media_duration(cta_wav)
+            norm_cta_ev = _normalize_events_to_sentences(safe_cta_tts, raw_cta_ev, cta_dur)
+            shifted_cta_ev = [
+                {"start": ev["start"] + body_cursor, "end": ev["end"] + body_cursor, "text": ev["text"]}
+                for ev in norm_cta_ev
+            ]
+
+            voice_mp3 = work_dir / f"voice_{plat}.mp3"
+            ass_path = work_dir / f"subs_{plat}.ass"
+
+            input_args: list[str] = []
+            concat_labels: list[str] = []
+            in_idx = 0
+            for bw, p_pause in zip(body_wavs, body_pauses):
+                input_args.extend(["-i", str(bw)])
+                concat_labels.append(f"[{in_idx}:a]")
+                in_idx += 1
+                if p_pause > 0.01:
+                    input_args.extend(["-f", "lavfi", "-t", f"{p_pause:.3f}", "-i", "anullsrc=r=48000:cl=mono"])
+                    concat_labels.append(f"[{in_idx}:a]")
+                    in_idx += 1
+            input_args.extend(["-i", str(cta_wav)])
+            concat_labels.append(f"[{in_idx}:a]")
+
+            filter_graph = f"{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1[aout]"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    *input_args,
+                    "-filter_complex",
+                    filter_graph,
+                    "-map",
+                    "[aout]",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "1",
+                    "-b:a",
+                    "192k",
+                    str(voice_mp3),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=45,
+            )
+
+            voice_dur = get_media_duration(voice_mp3)
+            total_dur = voice_dur + 0.4
+
+            # Exact slide durations: slide 1 & 2 match body_durs + body_pauses; final slide covers remaining time
+            slide_durations: list[float] = []
+            acc = 0.0
+            for idx, (d_val, p_val) in enumerate(zip(body_durs, body_pauses)):
+                if idx < len(body_durs) - 1:
+                    seg_d = d_val + p_val
+                    slide_durations.append(seg_d)
+                    acc += seg_d
+                else:
+                    slide_durations.append(max(0.5, total_dur - acc))
+
+            combined_tts = " ".join([*body_tts_segs, safe_cta_tts]).strip()
+            combined_disp = " ".join([*body_disp_segs, safe_cta_disp]).strip()
+            combined_events = [*body_events, *shifted_cta_ev]
+
+            build_ass_subtitles(
+                tts_text=combined_tts,
+                events=combined_events,
+                ass_path=ass_path,
+                voice_dur=voice_dur,
+                total_dur=total_dur,
+                banner_title=banner_title,
+                banner_font_size=banner_font_size,
+                font_name=font_name,
+                words_per_line=4,
+                subtitle_text=combined_disp,
+                show_follow_badge=apply_platform_badge,
+                badge_platform=(plat if apply_platform_badge else ""),
+            )
+
+            platform_outputs[plat] = {
+                "voice_path": voice_mp3,
+                "ass_path": ass_path,
+                "voice_dur": voice_dur,
+                "total_dur": total_dur,
+                "cta_dur": cta_dur,
+                "slide_durations": slide_durations,
+                "events": combined_events,
+            }
+
+        return {
+            "body_part_durations": body_durs,
+            "body_part_pauses": body_pauses,
+            "platforms": platform_outputs,
+        }
+    finally:
+        for p in body_wavs + cta_wavs:
+            p.unlink(missing_ok=True)
+
+
+async def generate_voice_and_ass(
+    tts_text: str,
+    voice: str,
+    rate: str,
+    audio_path: Path,
+    ass_path: Path,
+    banner_title: str = "",
+    banner_font_size: int = 46,
+    font_name: str = "Be Vietnam Pro ExtraBold",
+    cfg: dict | None = None,
+    cta_text: str = "",
+    sentence_pause_sec: float = 0.28,
+    cta_pause_sec: float = 0.45,
+    review_studio_filter: bool | None = None,
+    subtitle_text: str = "",
+    show_follow_badge: bool = False,
+) -> float:
+    """Synthesize natural Vietnamese voice cleanly: (1) GPU VieNeu/F5 clone -> (2) Viettel/FPT free API -> (3) edge-tts. Fails cleanly instead of using robotic fallbacks."""
+    config = cfg or {}
+    use_review_fx = False if review_studio_filter is None else bool(review_studio_filter) and False
+
+    safe_text = re.sub(r"[\"'‘’“”<>]", "", tts_text or "")
+    safe_text = re.sub(r"\s+", " ", safe_text).strip()
+    events = await _synthesize_audio_clip(
+        safe_text=safe_text,
+        voice=voice,
+        rate=rate,
+        audio_path=audio_path,
+        config=config,
+        cta_text=cta_text,
+        sentence_pause_sec=sentence_pause_sec,
+        cta_pause_sec=cta_pause_sec,
+        use_review_fx=use_review_fx,
+    )
 
     voice_dur = get_media_duration(audio_path)
     total_dur = voice_dur + 0.4
@@ -1190,6 +1605,7 @@ async def generate_voice_and_ass(
         font_name=font_name,
         words_per_line=4,
         subtitle_text=subtitle_text,
+        show_follow_badge=show_follow_badge,
     )
     return voice_dur
 
@@ -1748,7 +2164,7 @@ def build_video_package(
     cfg: dict | None = None,
     date_str: str | None = None,
 ) -> Path:
-    """Build video.mp4 + caption.txt in output/YYYY-MM-DD/<slug>/ with guaranteed temp cleanup."""
+    """Build video_tiktok.mp4 + caption_tiktok.txt and video_fb.mp4 + caption_fb.txt in output/YYYY-MM-DD/<slug>/."""
     config = cfg or load_config()
     check_ffmpeg_tools()
 
@@ -1758,13 +2174,13 @@ def build_video_package(
     rate = voice_cfg.get("rate", "+0%")
     sentence_pause_sec = float(voice_cfg.get("sentence_pause_sec", 0.28))
     cta_pause_sec = float(voice_cfg.get("cta_pause_sec", 0.45))
-    review_studio_filter = bool(voice_cfg.get("review_studio_filter", False))
 
     video_cfg = config.get("video", {})
     min_img_w = int(video_cfg.get("min_image_width", 600))
     max_portrait_aspect = float(video_cfg.get("max_image_aspect_portrait", 1.35))
     target_img_count = max(1, int(video_cfg.get("target_image_count", 5)))
     font_name = _resolve_ass_font_name(video_cfg.get("font_file", "BeVietnamPro-ExtraBold.ttf"))
+    active_platforms = resolve_export_platforms(config)
 
     day_folder = date_str or datetime.now().strftime("%Y-%m-%d")
     item_id = item.get("item_id", "item")
@@ -1772,32 +2188,57 @@ def build_video_package(
     out_dir = OUT_DIR / day_folder / folder_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    output_mp4 = out_dir / "video.mp4"
-    caption_path = out_dir / "caption.txt"
-
     job_temp = TEMP_DIR / f"job_{item_id}_{int(time.time())}"
     job_temp.mkdir(parents=True, exist_ok=True)
 
     try:
-        voice_path = job_temp / "voice.mp3"
-        ass_path = job_temp / "subs.ass"
+        # Prepare shared body + per-platform CTAs (synthesizing shared body TTS ONLY once)
+        platforms_map = script_pkg.get("platforms")
+        if isinstance(platforms_map, dict) and all(p in platforms_map for p in active_platforms):
+            body_disp = script_pkg.get("body_display_text") or " ".join(
+                p for p in (script_pkg.get("hook", ""), script_pkg.get("body", "")) if p
+            ).strip()
+            body_tts = script_pkg.get("body_tts_text") or script_pkg["tts_text"]
+            platform_ctas = {
+                plat: {
+                    "display_text": platforms_map[plat]["cta"],
+                    "tts_text": platforms_map[plat]["cta_tts_text"],
+                }
+                for plat in active_platforms
+            }
+            caption_texts = {plat: platforms_map[plat]["caption_txt"] for plat in active_platforms}
+        else:
+            fallback_cta = script_pkg.get("cta", "")
+            full_disp = script_pkg.get("display_text", "")
+            body_disp = full_disp.removesuffix(fallback_cta).strip() if fallback_cta and full_disp.endswith(fallback_cta) else full_disp
+            body_tts = script_pkg["tts_text"]
+            platform_ctas = {
+                plat: {"display_text": fallback_cta, "tts_text": fallback_cta}
+                for plat in active_platforms
+            }
+            caption_texts = {plat: script_pkg["caption_txt"] for plat in active_platforms}
 
-        voice_dur = asyncio.run(
-            generate_voice_and_ass(
-                script_pkg["tts_text"],
+        tts_bundle = asyncio.run(
+            synthesize_shared_body_and_platform_ctas(
+                body_parts=[
+                    {
+                        "name": "body",
+                        "display_text": body_disp,
+                        "tts_text": body_tts,
+                        "pause_after": cta_pause_sec,
+                    }
+                ],
+                platform_ctas=platform_ctas,
                 voice=voice,
                 rate=rate,
-                audio_path=voice_path,
-                ass_path=ass_path,
+                work_dir=job_temp,
                 banner_title=script_pkg.get("banner_title", ""),
                 banner_font_size=int(script_pkg.get("banner_font_size", 46)),
                 font_name=font_name,
                 cfg=config,
-                cta_text=script_pkg.get("cta", ""),
                 sentence_pause_sec=sentence_pause_sec,
                 cta_pause_sec=cta_pause_sec,
-                review_studio_filter=review_studio_filter,
-                subtitle_text=script_pkg.get("display_text", ""),
+                apply_platform_badge=True,
             )
         )
 
@@ -1825,25 +2266,29 @@ def build_video_package(
                 max_portrait_aspect=max_portrait_aspect,
             )
             valid_images.extend(stock_imgs)
-        logger.info(
-            f"  [*] Render: voice={voice_dur:.1f}s | valid_images={len(valid_images)} | "
-            f"bg_clips={len(_find_background_clips(track))} | music={len(_find_music_tracks())}"
-        )
 
-        render_video(
-            voice_path=voice_path,
-            ass_path=ass_path,
-            output_mp4=output_mp4,
-            track=track,
-            valid_images=valid_images,
-            cfg=config,
-            voice_dur=voice_dur,
-        )
+        for plat in active_platforms:
+            mp4_name, cap_name = PLATFORM_OUTPUT_FILES[plat]
+            out_mp4 = out_dir / mp4_name
+            out_cap = out_dir / cap_name
+            p_res = tts_bundle["platforms"][plat]
+            logger.info(
+                f"  [*] Render [{plat.upper()}]: voice={p_res['voice_dur']:.1f}s | valid_images={len(valid_images)} | "
+                f"bg_clips={len(_find_background_clips(track))} | music={len(_find_music_tracks())}"
+            )
+            render_video(
+                voice_path=p_res["voice_path"],
+                ass_path=p_res["ass_path"],
+                output_mp4=out_mp4,
+                track=track,
+                valid_images=valid_images,
+                cfg=config,
+                voice_dur=float(p_res["voice_dur"]),
+            )
+            if not out_mp4.exists() or out_mp4.stat().st_size < 10_000:
+                raise RuntimeError(f"File {mp4_name} đầu ra không hợp lệ hoặc quá nhỏ.")
+            out_cap.write_text(caption_texts[plat], encoding="utf-8")
 
-        if not output_mp4.exists() or output_mp4.stat().st_size < 10_000:
-            raise RuntimeError("File video.mp4 đầu ra không hợp lệ hoặc quá nhỏ.")
-
-        caption_path.write_text(script_pkg["caption_txt"], encoding="utf-8")
         return out_dir
     finally:
         shutil.rmtree(job_temp, ignore_errors=True)
