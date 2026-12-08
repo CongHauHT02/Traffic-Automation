@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -19,11 +20,16 @@ from pydantic import BaseModel
 
 from modules import BASE_DIR, get_logger, load_config
 from modules.ai_trend_helper import finish_ai_clip, generate_ai_trend_ideas
-from modules.collector import VN_TZ, _utc_now
+from modules.collector import VN_TZ, _utc_now, build_item_from_url
 from modules.gold_realtime import build_gold_video_package, fetch_realtime_gold_prices
 from modules.realtime_radar import get_realtime_snapshot
+from modules.script_writer import (
+    build_script_package_from_draft,
+    generate_script_package,
+    load_affiliate_catalog,
+)
 from modules.video_builder import OUT_DIR, TEMP_DIR
-from auto_shorts import build_article_from_url
+from auto_shorts import build_article_from_draft_package, build_article_from_url
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -42,6 +48,48 @@ _DASHBOARD_CACHE: dict[str, Any] = {
 _JOB_LOCK = threading.Lock()
 _JOBS: deque[dict[str, Any]] = deque(maxlen=30)
 _LOG_LINES: deque[str] = deque(maxlen=120)
+
+_DRAFT_LOCK = threading.Lock()
+_DRAFTS: dict[str, dict[str, Any]] = {}
+_DRAFT_DIR = TEMP_DIR / "drafts"
+
+
+def _save_draft_record(draft_rec: dict[str, Any]) -> None:
+    draft_id = draft_rec["draft_id"]
+    with _DRAFT_LOCK:
+        if len(_DRAFTS) >= 60:
+            oldest_key = next(iter(_DRAFTS))
+            _DRAFTS.pop(oldest_key, None)
+        _DRAFTS[draft_id] = draft_rec
+    try:
+        _DRAFT_DIR.mkdir(parents=True, exist_ok=True)
+        (_DRAFT_DIR / f"{draft_id}.json").write_text(
+            json.dumps(draft_rec, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _load_draft_record(draft_id: str) -> dict[str, Any]:
+    clean_id = (draft_id or "").strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Thiếu draft_id.")
+    with _DRAFT_LOCK:
+        found = _DRAFTS.get(clean_id)
+    if found is not None:
+        return found
+    disk_path = _DRAFT_DIR / f"{clean_id}.json"
+    if disk_path.exists():
+        try:
+            loaded = json.loads(disk_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("item"):
+                with _DRAFT_LOCK:
+                    _DRAFTS[clean_id] = loaded
+                return loaded
+        except Exception:
+            pass
+    raise HTTPException(status_code=404, detail=f"Không tìm thấy bản nháp '{clean_id}'. Hãy nhấn Soạn Nháp & Sửa lại.")
 
 
 class _UiLogHandler(logging.Handler):
@@ -158,6 +206,25 @@ class BuildArticleRequest(BaseModel):
     summary: str = ""
 
 
+class DraftRequest(BaseModel):
+    url: str
+    trend_keyword: str = ""
+    title: str = ""
+    monetization_goal: str = ""
+    product_hint: str = ""
+    summary: str = ""
+
+
+class BuildFromDraftRequest(BaseModel):
+    draft_id: str
+    title: str = ""
+    narration_text: str = ""
+    description_text: str = ""
+    cta_question: str = ""
+    hashtags_tiktok: list[str] | str = []
+    hashtags_fb: list[str] | str = []
+
+
 class OpenFolderRequest(BaseModel):
     path: str
 
@@ -223,6 +290,79 @@ def api_build_gold() -> JSONResponse:
         kind="gold",
         label="Tạo Video Giá Vàng Realtime ngay lúc này",
         worker_fn=lambda: build_gold_video_package(cfg=cfg, gold_data=cached_gold),
+    )
+    return JSONResponse({"ok": True, "job": job})
+
+
+@app.post("/api/draft")
+def api_create_draft(req: DraftRequest) -> JSONResponse:
+    clean_url = (req.url or "").strip()
+    if not clean_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Vui lòng dán link bài báo bắt đầu bằng http:// hoặc https://")
+
+    cfg = load_config()
+    article_timeout = int(cfg.get("collector", {}).get("article_timeout", 15))
+    item = build_item_from_url(
+        url=clean_url,
+        trend_keyword=req.trend_keyword,
+        title=req.title,
+        monetization_goal=req.monetization_goal,
+        product_hint=req.product_hint,
+        summary=req.summary,
+        timeout=article_timeout,
+    )
+    catalog = load_affiliate_catalog()
+    pkg = generate_script_package(item, cfg=cfg, catalog=catalog, persist_cta=False)
+
+    q_stem = (pkg.get("question_stem") or "").strip()
+    cta_question = (q_stem[0].upper() + q_stem[1:]) if q_stem else ""
+    draft_id = uuid.uuid4().hex[:10]
+    public_payload = {
+        "ok": True,
+        "draft_id": draft_id,
+        "source_url": item.get("url", clean_url),
+        "title": pkg.get("title") or item.get("title", ""),
+        "sapo": item.get("sapo") or item.get("summary") or "",
+        "full_article_text": item.get("full_text") or item.get("body_excerpt") or item.get("summary") or "",
+        "narration_text": pkg.get("body_display_text") or "",
+        "description_text": pkg.get("description") or item.get("summary") or "",
+        "cta_question": cta_question,
+        "hashtags_tiktok": pkg["platforms"]["tiktok"]["hashtags"],
+        "hashtags_fb": pkg["platforms"]["facebook"]["hashtags"],
+        "images": item.get("images", []),
+    }
+    _save_draft_record({**public_payload, "item": item})
+    _append_ui_log(f"Đã tạo bản nháp #{draft_id}: {public_payload['title'][:65]}")
+    return JSONResponse(public_payload)
+
+
+@app.post("/api/build-from-draft")
+def api_build_from_draft(req: BuildFromDraftRequest) -> JSONResponse:
+    draft_rec = _load_draft_record(req.draft_id)
+    item = dict(draft_rec["item"])
+    final_title = (req.title or draft_rec.get("title") or item.get("title", "")).strip()
+    final_narration = (req.narration_text or draft_rec.get("narration_text") or "").strip()
+    if not final_narration:
+        raise HTTPException(status_code=400, detail="Lời đọc kịch bản (TTS) không được để trống.")
+
+    cfg = load_config()
+    catalog = load_affiliate_catalog()
+    script_pkg = build_script_package_from_draft(
+        item=item,
+        title=final_title,
+        narration_text=final_narration,
+        description_text=req.description_text if req.description_text.strip() else draft_rec.get("description_text", ""),
+        cta_question=req.cta_question if req.cta_question.strip() else draft_rec.get("cta_question", ""),
+        hashtags_tiktok=req.hashtags_tiktok if req.hashtags_tiktok else draft_rec.get("hashtags_tiktok", []),
+        hashtags_fb=req.hashtags_fb if req.hashtags_fb else draft_rec.get("hashtags_fb", []),
+        cfg=cfg,
+        catalog=catalog,
+    )
+    item_for_build = {**item, "title": final_title}
+    job = _enqueue_job(
+        kind="article",
+        label=f"Xuất từ bản nháp: {final_title[:60]}",
+        worker_fn=lambda: build_article_from_draft_package(item_for_build, script_pkg, cfg=cfg),
     )
     return JSONResponse({"ok": True, "job": job})
 
@@ -391,10 +531,55 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     background: var(--panel2); border: 1px solid var(--border); border-radius: 12px;
     padding: 12px 14px; margin-bottom: 10px; display: flex; justify-content: space-between; gap: 12px; align-items: center;
   }
+  .trend-actions { display: flex; gap: 8px; flex-shrink: 0; align-items: center; flex-wrap: wrap; }
   .trend-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 5px; font-size: 12px; align-items: center; }
   .url-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
   .url-bar input[type="url"] { flex: 2 1 260px; }
   .url-bar input[type="text"] { flex: 1 1 160px; }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(2, 6, 23, 0.82); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; padding: 18px; z-index: 999;
+  }
+  .modal-backdrop.open { display: flex; }
+  .draft-modal {
+    width: min(1240px, 96vw); max-height: 92vh; background: var(--panel); border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 18px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+  .draft-modal-header {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0c1426;
+  }
+  .draft-modal-header h2 { margin: 0; font-size: 17px; color: var(--accent); }
+  .draft-cols {
+    display: grid; grid-template-columns: 1fr 1.08fr; gap: 18px; padding: 18px 20px; overflow-y: auto; flex: 1;
+  }
+  @media (max-width: 960px) { .draft-cols { grid-template-columns: 1fr; } }
+  .draft-pane {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .draft-pane-title { font-size: 13px; font-weight: 700; color: var(--gold); text-transform: uppercase; letter-spacing: 0.4px; }
+  .sapo-box {
+    background: rgba(245, 197, 66, 0.1); border-left: 3px solid var(--gold); border-radius: 8px;
+    padding: 10px 12px; font-weight: 700; font-size: 13.5px; color: #fef3c7; line-height: 1.5;
+  }
+  .article-scroll {
+    background: #070b14; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+    max-height: 48vh; overflow-y: auto; font-size: 13px; color: #e2e8f0; line-height: 1.6;
+  }
+  .article-scroll p { margin: 0 0 10px; }
+  .article-scroll p:last-child { margin-bottom: 0; }
+  .field-group { display: flex; flex-direction: column; gap: 5px; }
+  .field-label-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: #cbd5e1; }
+  .draft-pane textarea, .draft-pane input[type="text"] {
+    width: 100%; background: #070b14; color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 11px; font-family: inherit; font-size: 13px; line-height: 1.48;
+  }
+  .draft-pane textarea { resize: vertical; }
+  .draft-modal-footer {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 12px 20px; border-top: 1px solid var(--border); background: #0c1426;
+  }
   .idea-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
   .prompt-box { background: #070b14; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; color: #cbd5e1; margin: 8px 0; }
   .log-box {
@@ -467,7 +652,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="url-bar">
             <input type="url" id="customUrl" placeholder="Dán bất kỳ link bài báo nào (VnExpress, Tuổi Trẻ, Dân Trí...) để dựng ngay">
             <input type="text" id="customTrend" placeholder="Từ khóa trend (tùy chọn)">
-            <button class="btn btn-green" onclick="buildCustomUrl()">▶ Dựng Video Ngay</button>
+            <button id="btnDraftUrl" class="btn btn-primary" onclick="openDraftFromUrl()">📝 Soạn Nháp &amp; Sửa</button>
+            <button class="btn btn-green" onclick="buildCustomUrl()">⚡ Dựng Nhanh</button>
           </div>
           <div id="trendsContainer"></div>
         </div>
@@ -492,6 +678,71 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
             </div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="draftModal" class="modal-backdrop" onclick="if(event.target===this) closeDraftModal()">
+  <div class="draft-modal" role="dialog" aria-modal="true" aria-labelledby="draftModalHeading">
+    <div class="draft-modal-header">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <h2 id="draftModalHeading">📝 Soạn Nháp &amp; Sửa Kịch Bản (2 Cột)</h2>
+        <span id="draftImgBadge" class="pill pill-blue">0 ảnh</span>
+      </div>
+      <button class="btn btn-ghost" style="padding:6px 12px;" onclick="closeDraftModal()">✕ Đóng</button>
+    </div>
+    <div class="draft-cols">
+      <div class="draft-pane">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <span class="draft-pane-title">Cột trái — Bài báo gốc đầy đủ</span>
+          <a id="draftSrcLink" href="#" target="_blank" style="font-size:12px;color:var(--accent);">Mở bài gốc ↗</a>
+        </div>
+        <h3 id="draftSrcTitle" style="margin:0;font-size:15px;color:#fff;">--</h3>
+        <div style="font-size:11px;font-weight:700;color:var(--gold);letter-spacing:0.3px;">SAPO BÀI BÁO</div>
+        <div id="draftSrcSapo" class="sapo-box">--</div>
+        <div style="font-size:11px;font-weight:700;color:var(--muted);letter-spacing:0.3px;">TOÀN BỘ THÂN BÀI (COPY SỐ LIỆU SANG CỘT PHẢI NẾU CẦN)</div>
+        <div id="draftSrcBody" class="article-scroll">--</div>
+      </div>
+
+      <div class="draft-pane">
+        <span class="draft-pane-title">Cột phải — Trình chỉnh sửa kịch bản</span>
+        <div class="field-group">
+          <div class="field-label-row"><label for="draftEditTitle">Tiêu đề bìa (TopHook &amp; Caption)</label></div>
+          <input type="text" id="draftEditTitle" placeholder="Nhập tiêu đề bìa ngắn gọn, đúng trọng tâm">
+        </div>
+        <div class="field-group">
+          <div class="field-label-row">
+            <label for="draftEditNarration">Lời đọc kịch bản (TTS — mở đầu &amp; thân bài)</label>
+            <span id="draftWordCounter" class="pill pill-blue">0 từ • Ước tính ~0 giây đọc</span>
+          </div>
+          <textarea id="draftEditNarration" rows="7" oninput="updateDraftWordCounter()" placeholder="Nội dung lời đọc TTS..."></textarea>
+        </div>
+        <div class="field-group">
+          <div class="field-label-row"><label for="draftEditDesc">Mô tả Caption (Sapo + kết quả chính)</label></div>
+          <textarea id="draftEditDesc" rows="3" placeholder="Mô tả cho caption_tiktok.txt và caption_fb.txt..."></textarea>
+        </div>
+        <div class="field-group">
+          <div class="field-label-row"><label for="draftEditCta">Câu hỏi tương tác (CTA cuối video &amp; bình luận ghim)</label></div>
+          <input type="text" id="draftEditCta" oninput="updateDraftWordCounter()" placeholder="Câu hỏi mở cho người xem bình luận">
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="field-group">
+            <div class="field-label-row"><label for="draftEditTagsTt">Hashtags TikTok</label></div>
+            <input type="text" id="draftEditTagsTt">
+          </div>
+          <div class="field-group">
+            <div class="field-label-row"><label for="draftEditTagsFb">Hashtags Facebook</label></div>
+            <input type="text" id="draftEditTagsFb">
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="draft-modal-footer">
+      <div id="draftStatusMsg" style="font-size:12px;color:var(--muted);">Sẵn sàng chỉnh sửa và xuất 2 nền tảng.</div>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <button class="btn btn-ghost" onclick="closeDraftModal()">Hủy</button>
+        <button id="btnSubmitDraft" class="btn btn-gold" onclick="submitDraftBuild()">🎬 Xuất 2 Video (TikTok + FB)</button>
       </div>
     </div>
   </div>
@@ -558,7 +809,10 @@ function renderState(data) {
           <div style="font-weight:700;font-size:14px;margin-bottom:3px;">#${idx+1} [${esc(it.trend_keyword)}] — ${esc(it.title)}</div>
           <div style="font-size:12px;color:var(--muted);">${esc(it.product_hint)} • <a href="${esc(it.url)}" target="_blank" style="color:var(--accent);">Mở bài gốc</a></div>
         </div>
-        <button class="btn btn-green" onclick='buildTrendItem(${JSON.stringify(it)})'>▶ Dựng Video Ngay</button>
+        <div class="trend-actions">
+          <button class="btn btn-primary" onclick='openDraftForItem(${JSON.stringify(it)}, this)'>📝 Soạn Nháp &amp; Sửa</button>
+          <button class="btn btn-green" onclick='buildTrendItem(${JSON.stringify(it)})'>⚡ Dựng Nhanh</button>
+        </div>
       </div>`;
     }).join('');
   }
@@ -647,6 +901,126 @@ async function buildGoldVideo() {
   if (!r.ok) { alert('Lỗi khởi tạo job giá vàng'); return; }
   await pollJobs();
 }
+
+async function fetchAndOpenDraft(payload, btnEl) {
+  const prevText = btnEl ? btnEl.textContent : '';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = '⏳ Đang bóc bài...';
+  }
+  try {
+    const r = await fetch('/api/draft', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const d = await r.json();
+    if (!r.ok) { alert(d.detail || 'Lỗi bóc tách bài báo'); return; }
+    openDraftModalWithData(d);
+  } catch (err) {
+    alert('Không thể tạo bản nháp: ' + err);
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prevText;
+    }
+  }
+}
+
+function openDraftFromUrl() {
+  const url = document.getElementById('customUrl').value.trim();
+  const trend = document.getElementById('customTrend').value.trim();
+  if (!url) { alert('Hãy dán link bài báo vào ô trước.'); return; }
+  fetchAndOpenDraft({ url, trend_keyword: trend }, document.getElementById('btnDraftUrl'));
+}
+
+function openDraftForItem(item, btnEl) {
+  fetchAndOpenDraft({
+    url: item.url,
+    trend_keyword: item.trend_keyword,
+    title: item.title,
+    monetization_goal: item.monetization_goal,
+    product_hint: item.product_hint,
+    summary: item.snippet || ''
+  }, btnEl);
+}
+
+let activeDraftId = '';
+
+function updateDraftWordCounter() {
+  const narr = (document.getElementById('draftEditNarration').value || '').trim();
+  const cta = (document.getElementById('draftEditCta').value || '').trim();
+  const narrWords = narr ? narr.split(/\s+/).length : 0;
+  const ctaWords = cta ? (cta.split(/\s+/).length + 11) : 0;
+  const totalWords = narrWords + ctaWords;
+  const estSec = totalWords > 0 ? Math.max(8, Math.round(totalWords / 3.3)) : 0;
+  const badge = document.getElementById('draftWordCounter');
+  badge.textContent = `${narrWords} từ (+CTA ~${totalWords} từ) • Ước tính ~${estSec} giây đọc`;
+  badge.className = 'pill ' + (totalWords >= 85 && totalWords <= 135 ? 'pill-green' : 'pill-gold');
+}
+
+function openDraftModalWithData(d) {
+  activeDraftId = d.draft_id || '';
+  document.getElementById('draftSrcTitle').textContent = d.title || '';
+  document.getElementById('draftSrcSapo').textContent = d.sapo || '(Bài báo không có Sapo riêng)';
+  const srcLink = document.getElementById('draftSrcLink');
+  srcLink.href = d.source_url || '#';
+  srcLink.textContent = d.source_url ? 'Mở bài gốc ↗' : '';
+  document.getElementById('draftImgBadge').textContent = `${(d.images || []).length} ảnh gốc`;
+
+  const paras = String(d.full_article_text || '').split('\\n\\n').map(s => s.trim()).filter(Boolean);
+  document.getElementById('draftSrcBody').innerHTML = paras.length
+    ? paras.map(p => `<p>${esc(p)}</p>`).join('')
+    : '<p>Không có nội dung thân bài bổ sung.</p>';
+
+  document.getElementById('draftEditTitle').value = d.title || '';
+  document.getElementById('draftEditNarration').value = d.narration_text || '';
+  document.getElementById('draftEditDesc').value = d.description_text || '';
+  document.getElementById('draftEditCta').value = d.cta_question || '';
+  document.getElementById('draftEditTagsTt').value = (d.hashtags_tiktok || []).join(' ');
+  document.getElementById('draftEditTagsFb').value = (d.hashtags_fb || []).join(' ');
+  document.getElementById('draftStatusMsg').textContent = `Đã bóc đủ ${(paras || []).length} đoạn văn bản • Bạn có thể copy thêm số liệu từ cột trái sang phải.`;
+  updateDraftWordCounter();
+  document.getElementById('draftModal').classList.add('open');
+}
+
+function closeDraftModal() {
+  document.getElementById('draftModal').classList.remove('open');
+}
+
+async function submitDraftBuild() {
+  if (!activeDraftId) { alert('Thiếu mã bản nháp.'); return; }
+  const narration = document.getElementById('draftEditNarration').value.trim();
+  if (!narration) { alert('Lời đọc kịch bản (TTS) không được để trống.'); return; }
+  const btn = document.getElementById('btnSubmitDraft');
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ Đang khởi tạo build...';
+  try {
+    const r = await fetch('/api/build-from-draft', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        draft_id: activeDraftId,
+        title: document.getElementById('draftEditTitle').value.trim(),
+        narration_text: narration,
+        description_text: document.getElementById('draftEditDesc').value.trim(),
+        cta_question: document.getElementById('draftEditCta').value.trim(),
+        hashtags_tiktok: document.getElementById('draftEditTagsTt').value.trim(),
+        hashtags_fb: document.getElementById('draftEditTagsFb').value.trim(),
+      })
+    });
+    const d = await r.json();
+    if (!r.ok) { alert(d.detail || 'Lỗi xuất video từ bản nháp'); return; }
+    closeDraftModal();
+    await pollJobs();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
+}
+
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDraftModal(); });
 
 async function buildTrendItem(item) {
   const r = await fetch('/api/build-article', {

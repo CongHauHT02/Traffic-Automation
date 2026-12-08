@@ -181,6 +181,69 @@ def run_build_selected(
     return _process_selected_items(items, config=config, db_path=db_path, date_str=today_str)
 
 
+def _collect_platform_export_result(
+    item: dict,
+    out_dir: Path,
+    config: dict,
+    base_res: dict | None = None,
+) -> dict:
+    platforms = resolve_export_platforms(config)
+    primary_mp4_name, primary_cap_name = PLATFORM_OUTPUT_FILES[platforms[0]]
+    tiktok_mp4 = out_dir / PLATFORM_OUTPUT_FILES["tiktok"][0]
+    tiktok_cap = out_dir / PLATFORM_OUTPUT_FILES["tiktok"][1]
+    fb_mp4 = out_dir / PLATFORM_OUTPUT_FILES["facebook"][0]
+    fb_cap = out_dir / PLATFORM_OUTPUT_FILES["facebook"][1]
+    base = dict(base_res or {"total": 1, "success": 1, "failed": 0, "outputs": [out_dir]})
+    return {
+        **base,
+        "item": item,
+        "out_dir": out_dir,
+        "platforms": platforms,
+        "video_path": out_dir / primary_mp4_name,
+        "caption_path": out_dir / primary_cap_name,
+        "video_tiktok_path": tiktok_mp4 if "tiktok" in platforms and tiktok_mp4.exists() else None,
+        "caption_tiktok_path": tiktok_cap if "tiktok" in platforms and tiktok_cap.exists() else None,
+        "video_fb_path": fb_mp4 if "facebook" in platforms and fb_mp4.exists() else None,
+        "caption_fb_path": fb_cap if "facebook" in platforms and fb_cap.exists() else None,
+    }
+
+
+def build_article_from_draft_package(
+    item: dict,
+    script_pkg: dict,
+    cfg: dict | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+    date_str: str | None = None,
+) -> dict:
+    """Build dual-platform videos from a pre-edited Draft script_pkg, verify files, update DB, and return paths."""
+    os.chdir(BASE_DIR)
+    check_ffmpeg_tools()
+    config = cfg or load_config()
+    today_str = date_str or datetime.now().strftime("%Y-%m-%d")
+    conn = init_db(db_path)
+    mark_pending(conn, item)
+    try:
+        out_dir = build_video_package(item, script_pkg, config, date_str=today_str)
+        platforms = resolve_export_platforms(config)
+        missing_or_corrupt: list[str] = []
+        for plat in platforms:
+            mp4_name, cap_name = PLATFORM_OUTPUT_FILES[plat]
+            mp4_path = out_dir / mp4_name
+            cap_path = out_dir / cap_name
+            if not mp4_path.exists() or mp4_path.stat().st_size < 10_000 or not cap_path.exists():
+                missing_or_corrupt.append(f"{mp4_name} / {cap_name}")
+        if missing_or_corrupt:
+            raise RuntimeError("Thiếu hoặc hỏng file đầu ra: " + ", ".join(missing_or_corrupt))
+
+        mark_done(conn, item["item_id"], out_dir)
+        return _collect_platform_export_result(item, out_dir, config)
+    except Exception as exc:
+        mark_failed(conn, item["item_id"], str(exc))
+        raise
+    finally:
+        conn.close()
+
+
 def build_article_from_url(
     url: str,
     trend_keyword: str = "",
@@ -212,25 +275,7 @@ def build_article_from_url(
     res = _process_selected_items([item], config=config, db_path=db_path, date_str=today_str)
     if res["success"] == 0 or not res["outputs"]:
         raise RuntimeError(f"Không dựng được video cho URL '{url}'. Xem logs/run.log để biết chi tiết.")
-    out_dir = res["outputs"][0]
-    platforms = resolve_export_platforms(config)
-    primary_mp4_name, primary_cap_name = PLATFORM_OUTPUT_FILES[platforms[0]]
-    tiktok_mp4 = out_dir / PLATFORM_OUTPUT_FILES["tiktok"][0]
-    tiktok_cap = out_dir / PLATFORM_OUTPUT_FILES["tiktok"][1]
-    fb_mp4 = out_dir / PLATFORM_OUTPUT_FILES["facebook"][0]
-    fb_cap = out_dir / PLATFORM_OUTPUT_FILES["facebook"][1]
-    return {
-        **res,
-        "item": item,
-        "out_dir": out_dir,
-        "platforms": platforms,
-        "video_path": out_dir / primary_mp4_name,
-        "caption_path": out_dir / primary_cap_name,
-        "video_tiktok_path": tiktok_mp4 if "tiktok" in platforms and tiktok_mp4.exists() else None,
-        "caption_tiktok_path": tiktok_cap if "tiktok" in platforms and tiktok_cap.exists() else None,
-        "video_fb_path": fb_mp4 if "facebook" in platforms and fb_mp4.exists() else None,
-        "caption_fb_path": fb_cap if "facebook" in platforms and fb_cap.exists() else None,
-    }
+    return _collect_platform_export_result(item, res["outputs"][0], config, base_res=res)
 
 
 def run_radar_now_mode(min_traffic: int = 2000, include_tiktok: bool = True) -> dict:

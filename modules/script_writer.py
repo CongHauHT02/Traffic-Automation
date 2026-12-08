@@ -14,8 +14,8 @@ from modules import BASE_DIR, get_logger, load_config, resolve_export_platforms
 
 DEFAULT_AFFILIATE_PATH = BASE_DIR / "config" / "affiliate_catalog.json"
 
-MIN_WORDS = 85
-MAX_WORDS = 125
+MIN_WORDS = 90
+MAX_WORDS = 130
 
 _EMOJI_RE = re.compile(
     "["
@@ -100,12 +100,60 @@ def int_to_vi(n: int) -> str:
     return " ".join(parts)
 
 
+_CURRENCY_UNIT_LEFT_MAP: dict[str, str] = {
+    "usd": "đô la Mỹ",
+    "đô la mỹ": "đô la Mỹ",
+    "đô la": "đô la",
+    "vnđ": "đồng",
+    "vnd": "đồng",
+    "đồng": "đồng",
+    "đ": "đồng",
+}
+_UNIT_SLASH_RIGHT_MAP: dict[str, str] = {
+    "ounce": "ao",
+    "oz": "ao",
+    "kg": "ki lô gam",
+    "g": "gam",
+    "m2": "mét vuông",
+    "m²": "mét vuông",
+    "m3": "mét khối",
+    "m³": "mét khối",
+    "kwh": "ki lô oát giờ",
+    "kw": "ki lô oát",
+}
+_UNIT_SLASH_RE = re.compile(
+    r"(?<![^\W\d_])"
+    r"(đô\s+la(?:\s+mỹ)?|usd|vnđ|vnd|đồng|đ|triệu|nghìn|ngàn|tỷ|tỉ|euro|eur|yên|tệ|bảng|cây|kg|g|lít|ml|cái|chiếc|người|lần|giờ|bài|video|hộ)"
+    r"\s*/\s*"
+    r"(cổ\s+phiếu|ounce|oz|thùng|lít|ml|kg|g|lượng|chỉ|cây|cái|chiếc|hộp|gói|tấn|tạ|yến|mét|m2|m²|m3|m³|người|lượt|hộ|suất|căn|vé|ngày|tuần|tháng|năm|giờ|lần|bài|video|phiên|kwh|kw)"
+    r"(?![^\W\d_])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_unit_slashes(text: str) -> str:
+    """Expand currency/measure and unit/unit slash forms into natural Vietnamese 'mỗi <đơn vị>'."""
+    def _repl(match: re.Match[str]) -> str:
+        raw_left = re.sub(r"\s+", " ", match.group(1).strip())
+        raw_right = re.sub(r"\s+", " ", match.group(2).strip())
+        left_spoken = _CURRENCY_UNIT_LEFT_MAP.get(raw_left.lower(), raw_left)
+        right_spoken = _UNIT_SLASH_RIGHT_MAP.get(
+            raw_right.lower(),
+            raw_right.lower() if raw_right.isupper() else raw_right,
+        )
+        return f"{left_spoken} mỗi {right_spoken}"
+
+    spaced = re.sub(r"(?<=\d)(vnđ|vnd|đồng|đ|usd)(?=\s*/)", r" \1", text, flags=re.IGNORECASE)
+    return _UNIT_SLASH_RE.sub(_repl, spaced)
+
+
 def normalize_for_tts(text: str) -> str:
     """Normalize Vietnamese abbreviations, currency shorthand, dates, times, and percentages for TTS ONLY."""
     if not text:
         return ""
 
-    out = text
+    # Run slash-unit conversion BEFORE expanding USD -> 'đô la Mỹ' and BEFORE generic '/' -> ' hoặc '
+    out = _normalize_unit_slashes(text)
 
     # 1. Standard abbreviations (longest/specific patterns first)
     abbr_replacements = [
@@ -139,12 +187,17 @@ def normalize_for_tts(text: str) -> str:
         (r"\bChat\s*GPT\b", "chát gi pi ti", re.IGNORECASE),
         (r"\bOpen\s*AI\b", "âu pần ai", re.IGNORECASE),
         (r"\bprompts?\b", "câu lệnh", re.IGNORECASE),
+        (r"\bOPEC\s*\+(?!\w)", "ô péc cộng", re.IGNORECASE),
+        (r"\bOPEC\b", "ô péc", re.IGNORECASE),
         (r"\bCEO\b", "xi i âu", 0),
         (r"\bTNHH\b", "trách nhiệm hữu hạn", 0),
         (r"\bIT\b", "ai ti", 0),
     ]
     for pattern, repl, flags in abbr_replacements:
         out = re.sub(pattern, repl, out, flags=flags)
+
+    # Read remaining acronym '+' suffixes (e.g. Disney+, 5G+, A+) naturally as 'cộng' without affecting numbers like 5 + 3
+    out = re.sub(r"(?<=[A-Za-zÀ-ỹĐđ])\s*\+(?!\s*\d|[A-Za-zÀ-ỹĐđ+])", " cộng", out)
 
     # 2. Times HH:MM -> HH giờ MM phút (before dates, protecting aspect ratio 9:16), then dates dd/mm/yyyy, dd/mm, dd-mm, dd.mm
     def _repl_hhmm(m: re.Match) -> str:
@@ -236,7 +289,17 @@ def normalize_for_tts(text: str) -> str:
 
     out = re.sub(r"(?i)(?:\bngày\s+)?(\s*)(?<![\d.,])(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b", _repl_full_date, out)
     out = re.sub(
-        r"(?i)(?:\b(ngày|(?:trưa|tối|sáng|chiều|đêm|hôm)\s+nay|trưa|tối|sáng|chiều|đêm|hôm|từ|đến|mùng|hạn|đợt|kỳ\s+nghỉ|kỳ|vào|lịch|nghỉ|ngày\s+lễ|lễ|áp\s+dụng|bắt\s+đầu|dự\s+kiến|phút|giờ|lúc|tết(?:\s+(?:dương|âm)\s+lịch)?|dịp|kỷ\s+niệm|quốc\s+khánh|lao\s+động|chiến\s+thắng|giải\s+phóng|hùng\s+vương|giỗ\s+tổ|nhà\s+giáo|phụ\s+nữ|thầy\s+thuốc|khai\s+giảng)(\s+(?:[-–—]\s+)?))?"
+        r"(?i)(?<![\d.,])(\d{1,2}[./]\d{1,2})\s*[-–—]\s*(\d{1,2}[./]\d{1,2})\b",
+        r"\1 đến \2",
+        out,
+    )
+    out = re.sub(
+        r"(?i)\b((?:hôm|ngày|sáng|trưa|chiều|tối|đêm)\s+(?:nay|qua|mai)|(?:chốt\s+)?phiên(?:\s+giao\s+dịch)?|giao\s+dịch|ngày)\s*\(\s*(\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?)\s*\)",
+        r"\1 \2",
+        out,
+    )
+    out = re.sub(
+        r"(?i)(?:\b(ngày|(?:trưa|tối|sáng|chiều|đêm|hôm)\s+nay|trưa|tối|sáng|chiều|đêm|hôm|chốt\s+phiên(?:\s+giao\s+dịch)?|phiên\s+giao\s+dịch|giao\s+dịch|phiên(?:\s+ngày)?|tới|từ|đến|mùng|hạn|đợt|kỳ\s+nghỉ|kỳ|vào|lịch|nghỉ|ngày\s+lễ|lễ|áp\s+dụng|bắt\s+đầu|dự\s+kiến|phút|giờ|lúc|tết(?:\s+(?:dương|âm)\s+lịch)?|dịp|kỷ\s+niệm|quốc\s+khánh|lao\s+động|chiến\s+thắng|giải\s+phóng|hùng\s+vương|giỗ\s+tổ|nhà\s+giáo|phụ\s+nữ|thầy\s+thuốc|khai\s+giảng)(\s+(?:[-–—]\s+)?))?"
         r"(?<![\d.,])(\d{1,2})([./-])(\d{1,2})(\s+(?:âm\s+lịch|dương\s+lịch|âl|dl))?\b"
         r"(?!\.\d|\s*(?:độ|tỷ|tỉ|triệu|nghìn|ngàn|%|tuổi|năm|giờ|phút|giây|ngày|tháng|tuần|người|lần|k\b|tr\b|w\b|kw\b|m2|m²|cm|mm|kg|g\b|lít|m\b|km\b|ha\b|usd|đồng|tấn))",
         _repl_short_date,
@@ -281,13 +344,7 @@ def normalize_for_tts(text: str) -> str:
     # 5. Unit slashes (đồng/lượng, km/h, người/ngày -> mỗi / trên) BEFORE generic 'hoặc', plus ranges & symbols
     out = re.sub(r"\bkm\s*/\s*h\b", "ki lô mét trên giờ", out, flags=re.IGNORECASE)
     out = re.sub(r"\bm\s*/\s*s\b", "mét trên giây", out, flags=re.IGNORECASE)
-    out = re.sub(
-        r"\b(đồng|triệu|nghìn|ngàn|tỷ|cây|kg|g|lít|ml|cái|chiếc|người|lần|giờ|bài|video|hộ)\s*/\s*"
-        r"(lượng|chỉ|cây|kg|g|lít|ml|cái|chiếc|hộp|gói|tấn|tạ|yến|mét|m2|m²|ngày|tuần|tháng|năm|giờ|lần|người|lượt|hộ|suất)\b",
-        r"\1 mỗi \2",
-        out,
-        flags=re.IGNORECASE,
-    )
+    out = _normalize_unit_slashes(out)
     out = out.replace("&", " và ")
     out = re.sub(r"(?<=[^\W\d_])/(?=[^\W\d_])", " hoặc ", out)
     out = add_breathing_pauses(out)
@@ -585,6 +642,17 @@ _HOLIDAY_SCHEDULE_CTAS = (
     "dự định của bạn cho lịch nghỉ sắp tới thế nào?",
 )
 
+_FUEL_PRICE_SETTLED_CTAS = (
+    "mức điều chỉnh này có giúp bạn nhẹ ví hơn chút nào không?",
+    "tầm giá mới này bạn thấy đã hợp lý chưa?",
+    "tình hình giá cả thế này ảnh hưởng tới bạn thế nào?",
+)
+_FUEL_PRICE_PENDING_CTAS = (
+    "theo bạn đợt điều chỉnh này giá tăng hay hạ?",
+    "bạn dự đoán đợt điều chỉnh này sẽ tăng hay giảm?",
+)
+_FUEL_PRICE_CTAS = _FUEL_PRICE_SETTLED_CTAS
+
 _NOTICE_POLICY_CTAS = (
     "bạn thấy quy định mới này có thuận tiện không?",
     "bạn đánh giá thế nào về thay đổi và lịch trình mới này?",
@@ -592,6 +660,23 @@ _NOTICE_POLICY_CTAS = (
 
 _HOLIDAY_TOPIC_RE = re.compile(
     r"\b(?:lịch\s+nghỉ|nghỉ\s+lễ|kỳ\s+nghỉ|nghỉ\s+tết|tết\s+dương\s+lịch|tết\s+âm\s+lịch|tết\s+nguyên\s+đán|tết)\b",
+    re.IGNORECASE,
+)
+_FUEL_PRICE_TOPIC_RE = re.compile(
+    r"\b(?:giá\s+xăng|giá\s+dầu|xăng\s+dầu|điều\s+chỉnh\s+giá|giá\s+điện|giá\s+vàng)\b",
+    re.IGNORECASE,
+)
+_FUEL_PRICE_SETTLED_RE = re.compile(
+    r"(?<!\w)(?:cùng\s+giảm|đồng\s+loạt\s+giảm|giảm\s+mạnh|cùng\s+tăng|đồng\s+loạt\s+tăng|"
+    r"chính\s+thức\s+tăng|chính\s+thức\s+giảm|xuống\s+còn|đã\s+điều\s+chỉnh\s+(?:tăng|giảm)|"
+    r"vừa\s+(?:tăng|giảm|hạ)|(?:giảm|hạ|tăng)\s+(?:tới\s+|hơn\s+)?\d[\d.,-]*\s*(?:đồng|nghìn|triệu|%)|"
+    r"giá\s+xăng\s*,?\s*dầu\s+(?:trong\s+nước\s+)?(?:cùng\s+)?(?:giảm|tăng|hạ))(?!\w)",
+    re.IGNORECASE,
+)
+_FUEL_PRICE_PENDING_RE = re.compile(
+    r"(?<!\w)(?:chiều\s+nay\s+điều\s+chỉnh|sắp\s+điều\s+chỉnh|dự\s+báo|dự\s+kiến|có\s+thể\s+tăng|"
+    r"có\s+thể\s+giảm|trước\s+giờ\s+điều\s+chỉnh|kỳ\s+điều\s+hành\s+tới|trong\s+nước\s+điều\s+chỉnh|"
+    r"phương\s+án\s+điều\s+chỉnh)(?!\w)",
     re.IGNORECASE,
 )
 _NOTICE_TOPIC_RE = re.compile(
@@ -625,35 +710,128 @@ def _drop_duplicate_lead_sentence(title: str, excerpt: str) -> str:
     return excerpt
 
 
-def _extract_caption_description(item: dict, title_clean: str) -> str:
-    """Pick 1-2 informative sentences from body_excerpt for caption MÔ TẢ instead of repeating TIÊU ĐỀ."""
-    summary_clean = _clean_caption_text(item.get("summary") or "")
-    need_from_excerpt = (
-        item.get("source") == "google_trends_vn"
-        or not summary_clean
-        or _token_overlap_ratio(title_clean, summary_clean) > 0.75
+_METRIC_TOKEN_RE = re.compile(
+    r"(?<!\w)(?:đồng|vnđ|vnd|triệu|tỷ|tỉ|ron\s*\d+|e5|e10|diesel|mazut|lít|kg|lượng|chỉ|kwh|"
+    r"giảm|tăng|hạ|xuống|còn|lên\s+mức|ở\s+mức)(?!\w)|%|\d+(?:[.,]\d+)?\s*(?:đồng|%|usd|lít|kg)",
+    re.IGNORECASE,
+)
+_DOMESTIC_RESULT_RE = re.compile(
+    r"(?<!\w)(?:trong\s+nước|liên\s+bộ|ron\s*95|e5\s*ron\s*92|e10|diesel|mazut|sjc|9999|"
+    r"vàng\s+nhẫn|quỹ\s+bình\s+ổn|\d{1,3}(?:[.,]\d{3})+\s*đồng)(?!\w)",
+    re.IGNORECASE,
+)
+_WORLD_BG_NOISE_RE = re.compile(
+    r"(?<!\w)(?:trung\s+đông|nga\s*-\s*ukraine|xung\s+đột|chịu\s+tác\s+động|cơ\s+sở\s+năng\s+lượng|"
+    r"opec\+?|usd\s+một\s+thùng|usd/thùng)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _is_near_duplicate_sentence(text_a: str, text_b: str) -> bool:
+    words_a = set(re.findall(r"\w+", (text_a or "").lower()))
+    words_b = set(re.findall(r"\w+", (text_b or "").lower()))
+    if not words_a or not words_b:
+        return False
+    inter = len(words_a & words_b)
+    jaccard = inter / len(words_a | words_b)
+    if jaccard >= 0.68:
+        return True
+    # Only use min-denominator overlap when lengths are comparable (prevent 5-word titles from dropping 30-word data sentences)
+    min_ratio = inter / min(len(words_a), len(words_b))
+    max_ratio = inter / max(len(words_a), len(words_b))
+    return min_ratio > 0.78 and max_ratio >= 0.45
+
+
+def _score_news_sentence(sent: str, idx: int, sapo_count: int, track: str = "huong_b") -> float:
+    """Score sentences so Sapo and concrete domestic metric/result sentences rank above background context."""
+    score = 0.0
+    if idx < sapo_count:
+        score += 120.0
+    low = (sent or "").lower()
+    has_vnd_price = bool(
+        re.search(r"\d+(?:[.,]\d+)?\s*(?:đồng|vnđ|vnd)(?!\s*(?:một|/)\s*thùng)", low)
     )
-    if not need_from_excerpt:
-        return summary_clean
+    has_usd = bool(re.search(r"(?<!\w)usd(?!\w)", low))
+    metric_hits = len(_METRIC_TOKEN_RE.findall(low))
+    if metric_hits:
+        score += min(45.0, metric_hits * 10.0)
+    if has_vnd_price:
+        score += 42.0
+    elif re.search(r"\d", sent) and re.search(r"(?<!\w)(?:đồng|triệu|tỷ|tỉ|lít|kg|kwh|lượng)(?!\w)|%", low):
+        score += 24.0
+    domestic_hits = len(_DOMESTIC_RESULT_RE.findall(low))
+    if domestic_hits and not (has_usd and not has_vnd_price):
+        score += min(55.0, domestic_hits * 20.0)
+    if has_usd and not has_vnd_price:
+        score -= 36.0
+    elif _WORLD_BG_NOISE_RE.search(low) and domestic_hits == 0:
+        score -= 24.0
+    if track == "huong_a" and _HOWTO_KEYWORDS_RE.search(low):
+        score += 18.0
+    # Slight earlier-order preference when scores tie cleanly
+    score -= idx * 0.25
+    return score
 
-    excerpt = _clean_caption_text(item.get("body_excerpt") or summary_clean or title_clean)
-    sentences = _split_sentences(excerpt)
-    picked: list[str] = []
-    for sent in sentences:
-        if _token_overlap_ratio(title_clean, sent) > 0.60:
+
+def _collect_article_sentences(item: dict, title_clean: str) -> tuple[list[str], int]:
+    """Build ordered unique sentences placing Sapo first, followed by clean body paragraphs."""
+    sapo_raw = clean_spoken_segment(item.get("sapo") or item.get("summary") or "")
+    body_raw = clean_spoken_segment(item.get("full_text") or item.get("body_excerpt") or "")
+    summary_raw = clean_spoken_segment(item.get("summary") or "")
+
+    candidates: list[str] = []
+
+    def _add_block(block: str, limit_sents: int | None = None) -> None:
+        if not block:
+            return
+        added = 0
+        for sent in _split_sentences(block):
+            has_num_data = bool(re.search(r"\d", sent)) and bool(_METRIC_TOKEN_RE.search(sent))
+            if _is_near_duplicate_sentence(title_clean, sent) and not has_num_data:
+                continue
+            if any(_is_near_duplicate_sentence(prev, sent) for prev in candidates):
+                continue
+            candidates.append(sent)
+            added += 1
+            if limit_sents is not None and added >= limit_sents:
+                break
+
+    _add_block(sapo_raw)
+    sapo_count = len(candidates)
+    _add_block(body_raw)
+    _add_block(summary_raw)
+    return candidates, sapo_count
+
+
+def _extract_caption_description(item: dict, title_clean: str) -> str:
+    """Build caption MÔ TẢ from Sapo + 1 main result sentence instead of truncating lead background."""
+    sapo_raw = _clean_caption_text(item.get("sapo") or item.get("summary") or "")
+    if sapo_raw and _is_near_duplicate_sentence(title_clean, sapo_raw):
+        sapo_raw = ""
+
+    body_clean = _clean_caption_text(item.get("full_text") or item.get("body_excerpt") or item.get("summary") or "")
+    body_sents = _split_sentences(body_clean)
+    filtered_sents: list[str] = []
+    for s in body_sents:
+        if _is_near_duplicate_sentence(title_clean, s):
             continue
-        picked.append(sent)
-        if len(picked) >= 2 or sum(len(s) for s in picked) >= 200:
-            break
+        if sapo_raw and _is_near_duplicate_sentence(sapo_raw, s):
+            continue
+        filtered_sents.append(s)
 
-    # If every sentence exceeded 0.60 overlap with a long title, still prefer the least-overlapping excerpt sentence over repeating TIÊU ĐỀ
-    if not picked and sentences:
-        candidates = sentences[1:] if len(sentences) > 1 else sentences
-        best_sent = min(candidates, key=lambda s: _token_overlap_ratio(title_clean, s))
-        if _token_overlap_ratio(title_clean, best_sent) < 0.90:
-            picked.append(best_sent)
+    picked: list[str] = []
+    if sapo_raw:
+        picked.append(sapo_raw)
+    if filtered_sents:
+        best_result = max(
+            enumerate(filtered_sents),
+            key=lambda pair: _score_news_sentence(pair[1], pair[0] + 1, sapo_count=0, track=item.get("track", "huong_b")),
+        )[1]
+        picked.append(best_result)
+    elif not picked and body_sents:
+        picked.append(body_sents[0])
 
-    return " ".join(picked).strip() if picked else (summary_clean or title_clean)
+    return " ".join(picked).strip() if picked else (sapo_raw or title_clean)
 
 
 def _get_platform_cta_cfg(cfg: dict | None, platform: str) -> dict:
@@ -765,9 +943,24 @@ def _select_question_stem(
     if track == "huong_a" and matched_product:
         return str(matched_product["cta"])
 
-    haystack = " ".join([item.get("title", ""), item.get("summary", ""), item.get("body_excerpt", "")]) if item else ""
+    haystack = " ".join(
+        [
+            item.get("title", ""),
+            item.get("sapo", ""),
+            item.get("summary", ""),
+            item.get("body_excerpt", ""),
+        ]
+    ) if item else ""
+    lead_haystack = " ".join([item.get("title", ""), item.get("sapo", ""), item.get("summary", "")]) if item else ""
     if _HOLIDAY_TOPIC_RE.search(haystack):
         pool = _HOLIDAY_SCHEDULE_CTAS
+    elif _FUEL_PRICE_TOPIC_RE.search(haystack):
+        if _FUEL_PRICE_SETTLED_RE.search(lead_haystack):
+            pool = _FUEL_PRICE_SETTLED_CTAS
+        elif _FUEL_PRICE_PENDING_RE.search(haystack):
+            pool = _FUEL_PRICE_PENDING_CTAS
+        else:
+            pool = _FUEL_PRICE_SETTLED_CTAS
     elif _NOTICE_TOPIC_RE.search(haystack):
         pool = _NOTICE_POLICY_CTAS
     elif track == "huong_a" and is_howto:
@@ -940,17 +1133,21 @@ def make_banner_title(title: str, max_chars: int = 72) -> tuple[str, int]:
 
 _BANNED_SPAM_HASHTAGS = frozenset({"#fyp", "#fypシ", "#viral", "#tiktok"})
 
-_TOPIC_HASHTAG_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("bụi mịn", "ô nhiễm", "không khí", "aqi", "pm2.5"), "#khongkhi"),
-    (("sức khỏe", "giảm cân", "mỡ máu", "tiểu đường", "giấc ngủ", "mất ngủ", "cổ vai gáy", "bác sĩ"), "#suckhoe"),
-    (("điện thoại", "iphone", "samsung", "ai", "chatgpt", "openai", "công nghệ", "laptop", "sạc", "pin"), "#congnghe"),
-    (("thời tiết", "rét", "mưa", "bão", "nồm", "nắng nóng", "tia uv"), "#thoitiet"),
-    (("skincare", "làm đẹp", "dưỡng da", "mỹ phẩm"), "#lamdep"),
-    (("gia dụng", "dọn nhà", "nhà bếp", "nấu ăn", "tết", "noel"), "#giadung"),
-    (("luật", "nghị định", "quy định", "mức phạt", "thuế", "bảo hiểm"), "#phapluat"),
-    (("giá vàng", "ngân hàng", "chứng khoán", "lãi suất", "bất động sản", "doanh nghiệp"), "#kinhte"),
-    (("bóng đá", "huy chương", "thể thao", "chung kết", "đại hội"), "#thethao"),
-    (("đại học", "tuyển sinh", "học sinh", "sinh viên", "sat", "tsa", "hust"), "#giaoduc"),
+_TOPIC_HASHTAG_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("giá xăng", "xăng dầu", "xăng ron", "e5 ron"), ("#giaxangdau", "#xangdau")),
+    (("giá dầu", "dầu thô", "dầu brent", "xăng dầu", "dầu hỏa", "dầu diesel"), ("#giadau",)),
+    (("giá điện", "tiền điện", "giá bán lẻ điện", "evn"), ("#giadien",)),
+    (("giá vàng", "vàng sjc", "vàng 9999"), ("#giavang", "#taichinh")),
+    (("bụi mịn", "ô nhiễm", "không khí", "aqi", "pm2.5"), ("#khongkhi",)),
+    (("sức khỏe", "giảm cân", "mỡ máu", "tiểu đường", "giấc ngủ", "mất ngủ", "cổ vai gáy", "bác sĩ"), ("#suckhoe",)),
+    (("điện thoại", "iphone", "samsung", "ai", "chatgpt", "openai", "công nghệ", "laptop", "sạc", "pin"), ("#congnghe",)),
+    (("thời tiết", "rét", "mưa", "bão", "nồm", "nắng nóng", "tia uv"), ("#thoitiet",)),
+    (("skincare", "làm đẹp", "dưỡng da", "mỹ phẩm"), ("#lamdep",)),
+    (("gia dụng", "dọn nhà", "nhà bếp", "nấu ăn", "tết", "noel"), ("#giadung",)),
+    (("luật", "nghị định", "quy định", "mức phạt", "thuế", "bảo hiểm"), ("#phapluat",)),
+    (("ngân hàng", "chứng khoán", "lãi suất", "bất động sản", "doanh nghiệp"), ("#kinhte",)),
+    (("bóng đá", "huy chương", "thể thao", "chung kết", "đại hội"), ("#thethao",)),
+    (("đại học", "tuyển sinh", "học sinh", "sinh viên", "sat", "tsa", "hust"), ("#giaoduc",)),
 )
 
 _TITLE_STOPWORDS = frozenset(
@@ -962,6 +1159,21 @@ _TITLE_STOPWORDS = frozenset(
         "nhieu",
         "khong",
         "ngay",
+        "hom",
+        "qua",
+        "mai",
+        "tuan",
+        "thang",
+        "nam",
+        "gio",
+        "phut",
+        "sang",
+        "trua",
+        "chieu",
+        "toi",
+        "dem",
+        "vua",
+        "hien",
         "dang",
         "cung",
         "nhu",
@@ -989,16 +1201,41 @@ _TITLE_STOPWORDS = frozenset(
 )
 
 
+def _normalize_caption_platform(platform: str | None) -> str:
+    norm = str(platform or "tiktok").strip().lower()
+    if norm in ("youtube", "yt", "youtube_shorts"):
+        return "youtube"
+    if norm in ("facebook", "fb", "reels", "fb_reels"):
+        return "facebook"
+    return "tiktok"
+
+
 def _phrase_to_hashtag(phrase: str) -> str:
-    norm = unicodedata.normalize("NFKD", (phrase or "").strip().lstrip("#"))
+    raw = (phrase or "").strip().lstrip("#")
+    if not raw:
+        return ""
+    # Focus on the lead topic clause before ':' or '-' separators so headlines do not glue dangling tail fragments
+    lead_clause = re.split(r"[:|–—]|(?:\s-\s)", raw, maxsplit=1)[0].strip()
+    candidate_src = lead_clause if len(re.findall(r"[^\W\d_]{2,}", lead_clause)) >= 2 else raw
+    norm = unicodedata.normalize("NFKD", candidate_src)
     ascii_str = norm.replace("đ", "d").replace("Đ", "D").encode("ascii", "ignore").decode("ascii").lower()
-    words = [w for w in re.findall(r"[a-z0-9]+", ascii_str) if len(w) >= 2 and w not in _TITLE_STOPWORDS]
+    ascii_str = re.sub(r"\b\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\b", " ", ascii_str)
+    ascii_str = re.sub(
+        r"\b(?:hom nay|hom qua|ngay mai|sang nay|trua nay|chieu nay|toi nay|dem nay|moi nhat|vua qua|hien nay)\b",
+        " ",
+        ascii_str,
+    )
+    words = [
+        w
+        for w in re.findall(r"[a-z0-9]+", ascii_str)
+        if len(w) >= 2 and not w.isdigit() and w not in _TITLE_STOPWORDS
+    ]
     if not words:
         return ""
     parts: list[str] = []
     cur_len = 0
-    for w in words[:4]:
-        if parts and cur_len + len(w) > 24:
+    for w in words[:3]:
+        if parts and cur_len + len(w) > 18:
             break
         parts.append(w)
         cur_len += len(w)
@@ -1011,8 +1248,14 @@ def _phrase_to_hashtag(phrase: str) -> str:
     return tag
 
 
-def _clean_hashtags(raw_tags: list[str], item: dict, is_howto: bool = False) -> list[str]:
-    """Ensure 4-5 SEO hashtags including up to 2 concrete topic tags and strictly banning #fyp/#viral/#tiktok."""
+def _clean_hashtags(
+    raw_tags: list[str],
+    item: dict,
+    is_howto: bool = False,
+    platform: str = "tiktok",
+) -> list[str]:
+    """Ensure 4-5 SEO hashtags with complete word boundaries, keeping #shorts ONLY for YouTube."""
+    plat = _normalize_caption_platform(platform)
     source = (item.get("source") or "").lower()
     haystack = " ".join(
         [
@@ -1024,16 +1267,19 @@ def _clean_hashtags(raw_tags: list[str], item: dict, is_howto: bool = False) -> 
     ).lower()
 
     specific: list[str] = []
-    trend_tag = _phrase_to_hashtag(item.get("trend_keyword", ""))
-    if trend_tag:
-        specific.append(trend_tag)
-
-    for triggers, tag in _TOPIC_HASHTAG_RULES:
+    for triggers, tags in _TOPIC_HASHTAG_RULES:
         if any(re.search(rf"(?<!\w){re.escape(t)}(?!\w)", haystack) for t in triggers):
-            if tag.lower() not in {t.lower() for t in specific}:
-                specific.append(tag)
-        if len(specific) >= 2:
+            for tag in tags:
+                if tag.lower() not in {t.lower() for t in specific}:
+                    specific.append(tag)
+                if len(specific) >= 3:
+                    break
+        if len(specific) >= 3:
             break
+
+    trend_tag = _phrase_to_hashtag(item.get("trend_keyword", ""))
+    if trend_tag and trend_tag.lower() not in {t.lower() for t in specific} and len(specific) < 3:
+        specific.append(trend_tag)
 
     if len(specific) < 2:
         title_tag = _phrase_to_hashtag(item.get("title", ""))
@@ -1052,40 +1298,44 @@ def _clean_hashtags(raw_tags: list[str], item: dict, is_howto: bool = False) -> 
         t_low = t.lower()
         if t_low in _BANNED_SPAM_HASHTAGS:
             return
+        if t_low == "#shorts" and plat != "youtube":
+            return
         if source != "vnexpress_giai_tri" and t_low == "#giaitri" and "giải trí" not in haystack:
             return
         if t_low not in seen_low:
             seen_low.add(t_low)
             cleaned.append(t)
 
-    for t in specific[:2]:
+    for t in specific[:3]:
         _add(t)
     for t in raw_tags:
         _add(t)
 
-    fallback_pool = (
-        ["#meovat", "#doisong", "#xuhuong", "#shorts"]
-        if item.get("track") == "huong_a" and is_howto
-        else ["#xuhuong", "#tintuc", "#tinhot", "#shorts"]
-    )
+    if item.get("track") == "huong_a" and is_howto:
+        fallback_pool = ["#meovat", "#doisong", "#xuhuong", "#tintuc", "#kienthuc"]
+    else:
+        fallback_pool = ["#tintuc", "#xuhuong", "#tinhot", "#tinmoi", "#capnhat"]
+    if plat == "youtube":
+        fallback_pool = [*fallback_pool[:-1], "#shorts"]
+
     for fb in fallback_pool:
         if len(cleaned) >= 5:
             break
         _add(fb)
 
-    return cleaned[:5]
+    return cleaned[:4] if plat == "facebook" else cleaned[:5]
 
 
-def _default_hashtags(item: dict, is_howto: bool = False) -> list[str]:
+def _default_hashtags(item: dict, is_howto: bool = False, platform: str = "tiktok") -> list[str]:
     track = item.get("track", "huong_b")
     source = (item.get("source") or "").lower()
     if track == "huong_a":
-        base = ["#meovat", "#doisong", "#xuhuong", "#shorts"] if is_howto else ["#doisong", "#gocnhin", "#xuhuong", "#shorts"]
+        base = ["#meovat", "#doisong", "#xuhuong", "#tintuc"] if is_howto else ["#doisong", "#gocnhin", "#xuhuong", "#tintuc"]
     elif source == "vnexpress_giai_tri":
-        base = ["#giaitri", "#tinhot", "#xuhuong", "#tintuc", "#shorts"]
+        base = ["#giaitri", "#tinhot", "#xuhuong", "#tintuc", "#tinmoi"]
     else:
-        base = ["#tinhot", "#xuhuong", "#tintuc", "#shorts"]
-    return _clean_hashtags(base, item, is_howto=is_howto)
+        base = ["#tintuc", "#xuhuong", "#tinhot", "#tinmoi"]
+    return _clean_hashtags(base, item, is_howto=is_howto, platform=platform)
 
 
 def _clean_caption_text(text: str) -> str:
@@ -1133,12 +1383,13 @@ def _finalize_factual_script(
     is_howto: bool,
     generator: str,
     cfg: dict | None = None,
+    persist_cta: bool = True,
 ) -> dict:
     track = item.get("track", "huong_b")
     question_stem = _select_question_stem(
         track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item
     )
-    prefix_idx = _advance_news_prefix_index()
+    prefix_idx = _advance_news_prefix_index(persist=persist_cta)
     cta = _compose_platform_cta(question_stem, platform="tiktok", prefix_idx=prefix_idx, cfg=cfg)
     hook_c, body_c, cta_c = _enforce_word_budget(hook, initial_body, cta, fallback_pool)
 
@@ -1162,6 +1413,7 @@ def _build_template_script(
     matched_product: dict | None,
     used_ctas: set[str] | None = None,
     cfg: dict | None = None,
+    persist_cta: bool = True,
 ) -> dict:
     """Lightweight CPU/RAM-friendly script generator (<50MB RAM) that opens straight into the topic in <2s."""
     title = clean_spoken_segment(item.get("title", ""))
@@ -1178,6 +1430,7 @@ def _build_template_script(
         is_howto=is_howto,
         generator="template",
         cfg=cfg,
+        persist_cta=persist_cta,
     )
 
 
@@ -1186,47 +1439,54 @@ def _build_extractive_script(
     matched_product: dict | None,
     used_ctas: set[str] | None = None,
     cfg: dict | None = None,
+    persist_cta: bool = True,
 ) -> dict:
-    """Fact-locked extractive script: selects 2-3 complete non-redundant journalist sentences with zero hallucination."""
+    """Fact-locked extractive script: prioritizes Sapo + concrete domestic result figures within 90-130 TTS words."""
+    track = item.get("track", "huong_b")
     title = clean_spoken_segment(item.get("title", ""))
     hook, is_howto = _build_factual_hook(item, title)
+    question_stem = _select_question_stem(
+        track, matched_product, is_howto=is_howto, used_ctas=used_ctas, item=item
+    )
+    sample_cta = _compose_platform_cta(question_stem, platform="facebook", prefix_idx=0, cfg=cfg)
+    fixed_tts_words = len(normalize_for_tts(f"{hook} {sample_cta}".strip()).split())
+    target_body_max = max(45, (MAX_WORDS - 2) - fixed_tts_words)
 
-    raw_excerpt = clean_spoken_segment(item.get("body_excerpt") or "")
-    raw_summary = clean_spoken_segment(item.get("summary") or "")
-    excerpt_cleaned = _drop_duplicate_lead_sentence(title, raw_excerpt) if raw_excerpt else ""
-    summary_cleaned = _drop_duplicate_lead_sentence(title, raw_summary) if raw_summary else ""
-
-    candidate_sentences: list[str] = []
-    for block in (excerpt_cleaned, summary_cleaned, clean_spoken_segment(title)):
-        if not block:
-            continue
-        for sent in _split_sentences(block):
-            if _token_overlap_ratio(title, sent) > 0.62:
-                continue
-            if any(_token_overlap_ratio(prev, sent) > 0.72 for prev in candidate_sentences):
-                continue
-            candidate_sentences.append(sent)
-
+    candidate_sentences, sapo_count = _collect_article_sentences(item, title)
     if not candidate_sentences:
-        fallback_seed = excerpt_cleaned or summary_cleaned or title
+        fallback_seed = clean_spoken_segment(item.get("sapo") or item.get("body_excerpt") or item.get("summary") or title)
         candidate_sentences = _split_sentences(fallback_seed) or ([fallback_seed] if fallback_seed else [])
+        sapo_count = 1 if candidate_sentences else 0
 
-    picked_sentences: list[str] = []
-    word_acc = 0
-    for sent in candidate_sentences:
-        s_words = len(sent.split())
-        if picked_sentences and (len(picked_sentences) >= 3 and word_acc >= 55):
-            break
-        if picked_sentences and word_acc + s_words > 82:
-            if word_acc >= 45:
-                break
-        picked_sentences.append(sent)
-        word_acc += s_words
-        if len(picked_sentences) >= 3 and word_acc >= 60:
+    ranked = sorted(
+        enumerate(candidate_sentences),
+        key=lambda pair: _score_news_sentence(pair[1], pair[0], sapo_count=sapo_count, track=track),
+        reverse=True,
+    )
+
+    picked_indices: list[int] = []
+    cur_body_tts = 0
+    for idx, sent in ranked:
+        sent_tts_words = len(normalize_for_tts(sent).split())
+        if not picked_indices and sent_tts_words <= target_body_max + 8:
+            picked_indices.append(idx)
+            cur_body_tts += sent_tts_words
+            continue
+        if cur_body_tts + sent_tts_words <= target_body_max:
+            picked_indices.append(idx)
+            cur_body_tts += sent_tts_words
+        if cur_body_tts + fixed_tts_words >= MAX_WORDS - 10:
             break
 
-    initial_body = " ".join(picked_sentences).strip()
-    fallback_pool = " ".join(candidate_sentences).strip() or excerpt_cleaned or summary_cleaned or title
+    if not picked_indices and candidate_sentences:
+        picked_indices = [ranked[0][0]]
+
+    picked_set = set(picked_indices)
+    ordered_picked = [candidate_sentences[i] for i in sorted(picked_indices)]
+    remaining_ranked = [sent for idx, sent in ranked if idx not in picked_set]
+
+    initial_body = " ".join(ordered_picked).strip()
+    fallback_pool = " ".join([*ordered_picked, *remaining_ranked]).strip() or title
     return _finalize_factual_script(
         item,
         hook=hook,
@@ -1237,6 +1497,7 @@ def _build_extractive_script(
         is_howto=is_howto,
         generator="extractive",
         cfg=cfg,
+        persist_cta=persist_cta,
     )
 
 
@@ -1397,19 +1658,43 @@ def format_caption_txt(
     platform: str = "tiktok",
 ) -> str:
     """Build platform-tailored caption_tiktok.txt or caption_fb.txt keeping natural Vietnamese formatting."""
-    plat = "facebook" if platform == "facebook" else "tiktok"
-    raw_tags = list(script_data.get("hashtags") or ["#tinhot", "#xuhuong", "#tintuc", "#shorts"])
-    plat_tags = [t for t in raw_tags if t.lower() not in _BANNED_SPAM_HASHTAGS]
+    plat = _normalize_caption_platform(platform)
+    default_pool = ["#tinhot", "#xuhuong", "#tintuc", "#tinmoi"] + (["#shorts"] if plat == "youtube" else ["#capnhat"])
+    raw_tags = list(script_data.get("hashtags") or default_pool)
+    plat_tags = [
+        t
+        for t in raw_tags
+        if t.lower() not in _BANNED_SPAM_HASHTAGS and (plat == "youtube" or t.lower() != "#shorts")
+    ]
     if plat == "facebook":
-        plat_tags = plat_tags[:4] if len(plat_tags) >= 3 else (plat_tags + ["#xuhuong", "#tintuc", "#shorts"])[:3]
+        for fb_tag in ["#xuhuong", "#tintuc", "#tinhot", "#tinmoi"]:
+            if len(plat_tags) >= 4:
+                break
+            if fb_tag.lower() not in {t.lower() for t in plat_tags}:
+                plat_tags.append(fb_tag)
+        plat_tags = plat_tags[:4]
     else:
+        for tt_tag in default_pool:
+            if len(plat_tags) >= 5:
+                break
+            if tt_tag.lower() not in {t.lower() for t in plat_tags}:
+                plat_tags.append(tt_tag)
         plat_tags = plat_tags[:5]
     hashtags_str = " ".join(plat_tags)
 
     track = item.get("track", "huong_b")
-    plat_cta_cfg = _get_platform_cta_cfg(cfg, plat)
+    plat_cta_cfg = _get_platform_cta_cfg(cfg, "facebook" if plat == "facebook" else "tiktok")
     caption_footer = str(plat_cta_cfg["caption_footer"]).strip()
-    cta_text = script_data.get("cta", "")
+    raw_question = str(script_data.get("question_stem") or script_data.get("cta") or "").strip()
+    pure_question = _strip_existing_channel_prefix(raw_question).strip()
+    pure_question = re.sub(
+        r"^(?:câu\s+hỏi\s+(?:tương\s+tác|thảo\s+luận)|gợi\s+ý\s+thảo\s+luận)\s*:\s*",
+        "",
+        pure_question,
+        flags=re.IGNORECASE,
+    ).strip()
+    if pure_question:
+        pure_question = pure_question[0].upper() + pure_question[1:]
 
     if track == "huong_a" and matched_product:
         pinned_comment = (
@@ -1420,11 +1705,10 @@ def format_caption_txt(
     elif track == "huong_a":
         pinned_comment = (
             "[Chưa khớp sản phẩm - tự chọn link hoặc để trống]\n"
-            f"Gợi ý thảo luận: {cta_text}"
+            f"{pure_question}"
         )
     else:
-        label = "Gợi ý thảo luận" if plat == "facebook" else "Câu hỏi tương tác"
-        pinned_comment = f"{label}: {cta_text}"
+        pinned_comment = pure_question
 
     comment_block_title = "GỢI Ý THẢO LUẬN" if plat == "facebook" else "BÌNH LUẬN GHIM"
     return (
@@ -1437,43 +1721,19 @@ def format_caption_txt(
     )
 
 
-def generate_script_package(
+def _assemble_script_package(
     item: dict,
-    cfg: dict | None = None,
-    catalog: dict | None = None,
+    script_data: dict,
+    matched_product: dict | None,
+    question_stem: str,
+    prefix_idx: int,
+    config: dict,
+    export_platforms: list[str],
     used_ctas: set[str] | None = None,
+    platform_tags_override: dict[str, list[str]] | None = None,
+    enforce_budget: bool = True,
 ) -> dict:
-    """Produce shared body + per-platform TikTok/Facebook scripts, normalized TTS text, and captions."""
-    config = cfg or load_config()
-    aff_catalog = catalog if catalog is not None else load_affiliate_catalog()
-    export_platforms = resolve_export_platforms(config)
-
-    matched_product = match_affiliate_product(item, aff_catalog)
-    mode = resolve_script_mode(config)
-
-    if mode == "ollama":
-        try:
-            script_data = _generate_with_ollama(item, config, matched_product, used_ctas=used_ctas)
-        except Exception as exc:
-            logger.warning(f"[!] Lỗi Ollama ({exc}), tự chuyển về extractive an toàn.")
-            script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas, cfg=config)
-    elif mode == "playwright":
-        try:
-            script_data = _generate_with_playwright(item, matched_product)
-        except Exception as exc:
-            logger.warning(f"[!] Fallback từ Playwright sang extractive ({exc}).")
-            script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas, cfg=config)
-    elif mode == "template":
-        script_data = _build_template_script(item, matched_product, used_ctas=used_ctas, cfg=config)
-    else:
-        script_data = _build_extractive_script(item, matched_product, used_ctas=used_ctas, cfg=config)
-
-    # Extract base question stem & shared prefix index so TikTok and Facebook stay aligned on topic but use platform-specific phrasing
-    question_stem = script_data.get("question_stem") or _strip_existing_channel_prefix(script_data["cta"])
-    prefix_idx = script_data.get("prefix_idx")
-    if prefix_idx is None:
-        prefix_idx = 0
-
+    """Assemble dual-platform scripts, normalized TTS text, captions, and banner metadata."""
     platforms_pkg: dict[str, dict] = {}
     max_cta_words = 0
     for plat in ("tiktok", "facebook"):
@@ -1483,35 +1743,44 @@ def generate_script_package(
         max_cta_words = max(max_cta_words, len(p_cta.split()))
         platforms_pkg[plat] = {"cta": p_cta}
 
-    # Trim shared body against the longest platform CTA so BOTH platform scripts stay within MAX_WORDS
-    body_display = " ".join(part for part in (script_data["hook"], script_data["body"]) if part).strip()
-    longest_cta = max((v["cta"] for v in platforms_pkg.values()), key=lambda s: len(s.split()))
-    for _ in range(10):
-        probe_tts = normalize_for_tts(f"{body_display} {longest_cta}".strip())
-        tts_words = probe_tts.split()
-        if len(tts_words) <= MAX_WORDS:
-            break
-        excess = max(1, len(tts_words) - MAX_WORDS)
-        body_words = script_data["body"].split()
-        if len(body_words) <= excess + 20:
-            break
-        script_data["body"] = _trim_text_cleanly(
-            script_data["body"],
-            len(body_words) - excess,
-            min_words_preferred=max(20, MIN_WORDS - len(script_data["hook"].split()) - max_cta_words),
-        )
-        body_display = " ".join(part for part in (script_data["hook"], script_data["body"]) if part).strip()
+    body_display = " ".join(part for part in (script_data.get("hook", ""), script_data.get("body", "")) if part).strip()
+    if enforce_budget and script_data.get("body"):
+        longest_cta = max((v["cta"] for v in platforms_pkg.values()), key=lambda s: len(s.split()))
+        for _ in range(10):
+            probe_tts = normalize_for_tts(f"{body_display} {longest_cta}".strip())
+            tts_words = probe_tts.split()
+            if len(tts_words) <= MAX_WORDS:
+                break
+            excess = max(1, len(tts_words) - MAX_WORDS)
+            body_words = script_data["body"].split()
+            if len(body_words) <= excess + 20:
+                break
+            script_data["body"] = _trim_text_cleanly(
+                script_data["body"],
+                len(body_words) - excess,
+                min_words_preferred=max(20, MIN_WORDS - len(script_data.get("hook", "").split()) - max_cta_words),
+            )
+            body_display = " ".join(part for part in (script_data.get("hook", ""), script_data.get("body", "")) if part).strip()
 
     body_tts = normalize_for_tts(body_display)
+    is_howto_flag = _is_howto_article(item)
     for plat, p_data in platforms_pkg.items():
         p_cta = p_data["cta"]
         p_disp = f"{body_display} {p_cta}".strip()
         p_tts = normalize_for_tts(p_disp)
         p_cta_tts = normalize_for_tts(p_cta)
-        plat_tags = list(script_data["hashtags"])
-        if plat == "facebook":
-            plat_tags = plat_tags[:4]
-        p_script_copy = {**script_data, "cta": p_cta, "hashtags": plat_tags}
+        raw_tags_for_plat = (
+            list(platform_tags_override[plat])
+            if platform_tags_override and platform_tags_override.get(plat)
+            else list(script_data.get("hashtags") or [])
+        )
+        plat_tags = _clean_hashtags(
+            raw_tags_for_plat,
+            item,
+            is_howto=is_howto_flag,
+            platform=plat,
+        )
+        p_script_copy = {**script_data, "cta": p_cta, "question_stem": question_stem, "hashtags": plat_tags}
         p_caption = format_caption_txt(item, p_script_copy, matched_product, cfg=config, platform=plat)
         p_data.update(
             {
@@ -1536,9 +1805,12 @@ def generate_script_package(
     )
     banner_title, banner_font_size = make_banner_title(banner_seed)
     return {
-        "hook": script_data["hook"],
-        "body": script_data["body"],
+        "hook": script_data.get("hook", ""),
+        "body": script_data.get("body", ""),
         "cta": primary_data["cta"],
+        "question_stem": question_stem,
+        "title": raw_title,
+        "description": script_data.get("description", ""),
         "body_display_text": body_display,
         "body_tts_text": body_tts,
         "platforms": platforms_pkg,
@@ -1551,8 +1823,146 @@ def generate_script_package(
         "caption_txt": primary_data["caption_txt"],
         "image_keywords": script_data.get("image_keywords") or extract_visual_keywords(item),
         "matched_product": matched_product,
-        "generator": script_data["generator"],
+        "generator": script_data.get("generator", "extractive"),
     }
+
+
+def generate_script_package(
+    item: dict,
+    cfg: dict | None = None,
+    catalog: dict | None = None,
+    used_ctas: set[str] | None = None,
+    persist_cta: bool = True,
+) -> dict:
+    """Produce shared body + per-platform TikTok/Facebook scripts, normalized TTS text, and captions."""
+    config = cfg or load_config()
+    aff_catalog = catalog if catalog is not None else load_affiliate_catalog()
+    export_platforms = resolve_export_platforms(config)
+
+    matched_product = match_affiliate_product(item, aff_catalog)
+    mode = resolve_script_mode(config)
+
+    if mode == "ollama":
+        try:
+            script_data = _generate_with_ollama(item, config, matched_product, used_ctas=used_ctas)
+        except Exception as exc:
+            logger.warning(f"[!] Lỗi Ollama ({exc}), tự chuyển về extractive an toàn.")
+            script_data = _build_extractive_script(
+                item, matched_product, used_ctas=used_ctas, cfg=config, persist_cta=persist_cta
+            )
+    elif mode == "playwright":
+        try:
+            script_data = _generate_with_playwright(item, matched_product)
+        except Exception as exc:
+            logger.warning(f"[!] Fallback từ Playwright sang extractive ({exc}).")
+            script_data = _build_extractive_script(
+                item, matched_product, used_ctas=used_ctas, cfg=config, persist_cta=persist_cta
+            )
+    elif mode == "template":
+        script_data = _build_template_script(
+            item, matched_product, used_ctas=used_ctas, cfg=config, persist_cta=persist_cta
+        )
+    else:
+        script_data = _build_extractive_script(
+            item, matched_product, used_ctas=used_ctas, cfg=config, persist_cta=persist_cta
+        )
+
+    question_stem = script_data.get("question_stem") or _strip_existing_channel_prefix(script_data["cta"])
+    prefix_idx = int(script_data.get("prefix_idx") or 0)
+    return _assemble_script_package(
+        item=item,
+        script_data=script_data,
+        matched_product=matched_product,
+        question_stem=question_stem,
+        prefix_idx=prefix_idx,
+        config=config,
+        export_platforms=export_platforms,
+        used_ctas=used_ctas,
+        enforce_budget=True,
+    )
+
+
+def _parse_hashtag_input(raw: list[str] | str | None) -> list[str]:
+    if isinstance(raw, str):
+        tokens = re.split(r"[\s,;]+", raw.strip())
+    elif isinstance(raw, list):
+        tokens = [str(x).strip() for x in raw]
+    else:
+        return []
+    out: list[str] = []
+    for t in tokens:
+        t_clean = t.strip().lstrip("#")
+        if t_clean:
+            out.append(f"#{t_clean}")
+    return out
+
+
+def build_script_package_from_draft(
+    item: dict,
+    title: str = "",
+    narration_text: str = "",
+    description_text: str = "",
+    cta_question: str = "",
+    hashtags_tiktok: list[str] | str | None = None,
+    hashtags_fb: list[str] | str | None = None,
+    cfg: dict | None = None,
+    catalog: dict | None = None,
+) -> dict:
+    """Build a synchronized dual-platform script package from user-edited Draft & Edit modal fields."""
+    config = cfg or load_config()
+    aff_catalog = catalog if catalog is not None else load_affiliate_catalog()
+    export_platforms = resolve_export_platforms(config)
+    matched_product = match_affiliate_product(item, aff_catalog)
+
+    title_clean = _clean_caption_text(title or item.get("title", "")) or item.get("title", "")
+    item_for_build = {**item, "title": title_clean}
+
+    narration_clean = clean_spoken_segment(narration_text or "")
+    sents = _split_sentences(narration_clean)
+    if len(sents) >= 2:
+        hook_part = sents[0]
+        body_part = " ".join(sents[1:]).strip()
+    else:
+        hook_part = narration_clean
+        body_part = ""
+
+    raw_q = _strip_existing_channel_prefix(cta_question or "")
+    if not raw_q:
+        raw_q = _select_question_stem(
+            item_for_build.get("track", "huong_b"),
+            matched_product,
+            is_howto=_is_howto_article(item_for_build),
+            item=item_for_build,
+        )
+
+    tt_tags = _parse_hashtag_input(hashtags_tiktok)
+    fb_tags = _parse_hashtag_input(hashtags_fb)
+    default_tags = _default_hashtags(item_for_build, is_howto=_is_howto_article(item_for_build))
+
+    desc_clean = _clean_caption_text(description_text or "") or _extract_caption_description(item_for_build, title_clean)
+    script_data = {
+        "hook": hook_part,
+        "body": body_part,
+        "cta": raw_q,
+        "question_stem": raw_q,
+        "title": title_clean,
+        "description": desc_clean,
+        "hashtags": tt_tags or default_tags,
+        "image_keywords": extract_visual_keywords(item_for_build),
+        "generator": "draft_edited",
+    }
+    prefix_idx = _advance_news_prefix_index(persist=True)
+    return _assemble_script_package(
+        item=item_for_build,
+        script_data=script_data,
+        matched_product=matched_product,
+        question_stem=raw_q,
+        prefix_idx=prefix_idx,
+        config=config,
+        export_platforms=export_platforms,
+        platform_tags_override={"tiktok": tt_tags or default_tags, "facebook": fb_tags or tt_tags or default_tags},
+        enforce_budget=False,
+    )
 
 
 def main() -> None:

@@ -47,7 +47,37 @@ _BOILERPLATE_PREFIXES = (
     "bình luận",
     "chia sẻ",
     "mời bạn đọc",
+    "chọn vnexpress",
+    "bước 1: bấm vào nút",
+    "khi ô vuông chuyển thành",
+    "khi nhìn thấy dấu tích xanh",
+    "thêm vnexpress trên google",
     "©",
+)
+_SKIP_CLASS_TOKENS = (
+    "location-stamp",
+    "title-popup",
+    "gabox",
+    "note-text",
+    "box-comment",
+    "box_comment",
+    "box-related",
+    "related-news",
+    "more-news",
+    "box-tin",
+    "recommend",
+)
+_SAPO_P_H2_CLASS_RE = re.compile(
+    r"(?:^|\s)(?:description|sapo|singular-sapo|content-detail-sapo|detail-sapo|article-sapo|article__sapo|cms-desc|sapo-detail|k14h-content-sapo|sapo_detail)(?:\s|$)",
+    re.IGNORECASE,
+)
+_SAPO_BOX_CLASS_RE = re.compile(
+    r"(?:^|\s)(?:sapo|singular-sapo|content-detail-sapo|detail-sapo|article-sapo|article__sapo|cms-desc|sapo-detail|k14h-content-sapo|sapo_detail)(?:\s|$)",
+    re.IGNORECASE,
+)
+_BRAND_SUFFIX_RE = re.compile(
+    r"\s*[-–|]\s*(?:VnExpress|Dân\s*Trí|VietNamNet|Tuổi\s*Trẻ(?:\s*Online)?|Thanh\s*Niên|Kenh14|CafeF|Lao\s*Động|Báo\s+[^\n]{2,30})\s*$",
+    re.IGNORECASE,
 )
 
 logger = get_logger("collector")
@@ -122,16 +152,19 @@ def _pick_largest_from_srcset(srcset_val: str) -> str:
 
 
 class _ArticleParser(HTMLParser):
-    """Lightweight HTML parser to extract leading <p> paragraphs, og:image, and in-article images/srcset."""
+    """Lightweight HTML parser to extract Sapo, leading/full <p> paragraphs, og:image, and in-article images/srcset."""
 
     def __init__(self) -> None:
         super().__init__()
         self._skip_depth = 0
         self._skip_tag_stack: list[str] = []
+        self._sapo_tag_stack: list[str] = []
+        self._sapo_buf: list[str] = []
         self._in_p = False
         self._in_h1 = False
         self._buf: list[str] = []
         self._h1_buf: list[str] = []
+        self.sapo: str = ""
         self.paragraphs: list[str] = []
         self.og_image: str | None = None
         self.og_title: str = ""
@@ -146,7 +179,7 @@ class _ArticleParser(HTMLParser):
 
         if (
             tag_l in ("script", "style", "nav", "footer", "header", "aside", "figcaption")
-            or "location-stamp" in class_l
+            or any(tok in class_l for tok in _SKIP_CLASS_TOKENS)
             or (
                 tag_l == "p"
                 and any(tok in class_l for tok in ("image", "caption", "author", "credit"))
@@ -167,7 +200,7 @@ class _ArticleParser(HTMLParser):
                 if t_val and not self.og_title:
                     self.og_title = t_val
             elif meta_key in ("description", "og:description"):
-                desc = clean_html(attr_map.get("content", ""))
+                desc = _BRAND_SUFFIX_RE.sub("", clean_html(attr_map.get("content", ""))).strip()
                 if len(desc) > len(self.meta_desc) and has_vietnamese_text(desc, min_markers=2):
                     self.meta_desc = desc
         elif tag_l == "h1" and self._skip_depth == 0 and not self.h1_title:
@@ -188,6 +221,21 @@ class _ArticleParser(HTMLParser):
                         break
             if picked:
                 self.article_images.append(picked)
+        elif self._sapo_tag_stack and self._skip_depth == 0:
+            if tag_l == self._sapo_tag_stack[-1]:
+                self._sapo_tag_stack.append(tag_l)
+            elif tag_l == "br":
+                self._sapo_buf.append(" ")
+        elif (
+            not self.sapo
+            and self._skip_depth == 0
+            and (
+                (tag_l in ("p", "h2") and _SAPO_P_H2_CLASS_RE.search(class_l))
+                or (tag_l in ("div", "span") and _SAPO_BOX_CLASS_RE.search(class_l))
+            )
+        ):
+            self._sapo_tag_stack = [tag_l]
+            self._sapo_buf = []
         elif tag_l == "p" and self._skip_depth == 0:
             self._in_p = True
             self._buf = []
@@ -198,6 +246,14 @@ class _ArticleParser(HTMLParser):
             self._skip_tag_stack.pop()
             if self._skip_depth > 0:
                 self._skip_depth -= 1
+            return
+        if self._sapo_tag_stack and self._sapo_tag_stack[-1] == tag_l:
+            self._sapo_tag_stack.pop()
+            if not self._sapo_tag_stack:
+                sapo_txt = re.sub(r"\s+", " ", html.unescape("".join(self._sapo_buf))).strip()
+                if len(sapo_txt) >= 20 and has_vietnamese_text(sapo_txt, min_markers=2) and not self.sapo:
+                    self.sapo = sapo_txt
+                self._sapo_buf = []
             return
         if tag_l == "h1" and self._in_h1:
             self._in_h1 = False
@@ -214,9 +270,13 @@ class _ArticleParser(HTMLParser):
             self._buf = []
 
     def handle_data(self, data: str) -> None:
-        if self._in_p and self._skip_depth == 0:
+        if self._skip_depth != 0:
+            return
+        if self._sapo_tag_stack:
+            self._sapo_buf.append(data)
+        elif self._in_p:
             self._buf.append(data)
-        elif self._in_h1 and self._skip_depth == 0:
+        elif self._in_h1:
             self._h1_buf.append(data)
 
 
@@ -611,18 +671,52 @@ _ACTIONABLE_HINT_RE = re.compile(
 )
 
 
+def _clean_article_paragraph(raw_para: str) -> str:
+    p_clean = strip_dateline_prefix(raw_para)
+    return re.sub(
+        r"(?<!\.)\.(?=\s+[a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ])",
+        ",",
+        p_clean,
+    ).strip()
+
+
+def _is_duplicate_text(text_a: str, text_b: str) -> bool:
+    if not text_a or not text_b:
+        return False
+    na = re.sub(r"\W+", "", text_a.lower())
+    nb = re.sub(r"\W+", "", text_b.lower())
+    if not na or not nb:
+        return False
+    if na == nb or (len(na) >= 30 and na in nb) or (len(nb) >= 30 and nb in na):
+        return True
+    wa = set(re.findall(r"\w+", text_a.lower()))
+    wb = set(re.findall(r"\w+", text_b.lower()))
+    if not wa or not wb:
+        return False
+    return (len(wa & wb) / min(len(wa), len(wb))) >= 0.78
+
+
 def fetch_article_details(
     url: str,
     fallback_summary: str = "",
     timeout: int = 10,
-    max_paragraphs: int = 3,
-    max_chars: int = 750,
+    max_paragraphs: int = 12,
+    max_chars: int = 3000,
     max_images: int = 10,
     prefer_actionable: bool = False,
 ) -> dict[str, Any]:
-    """Fetch article title, leading <p> excerpt, meta description, and up to max_images in one HTTP call."""
+    """Fetch article title, Sapo, body paragraphs, full text, meta description, and up to max_images."""
+    clean_fallback = _BRAND_SUFFIX_RE.sub("", clean_html(fallback_summary or "")).strip()
     if not url or not url.startswith("http") or "trends.google.com" in url:
-        return {"title": "", "summary": fallback_summary, "excerpt": fallback_summary, "images": []}
+        return {
+            "title": "",
+            "sapo": clean_fallback,
+            "summary": clean_fallback,
+            "excerpt": clean_fallback,
+            "full_text": clean_fallback,
+            "paragraphs": [clean_fallback] if clean_fallback else [],
+            "images": [],
+        }
 
     try:
         resp = requests.get(url, headers=HEADERS, timeout=timeout)
@@ -633,16 +727,19 @@ def fetch_article_details(
         parser.feed(resp.text)
         parser.close()
 
+        meta_clean = _BRAND_SUFFIX_RE.sub("", parser.meta_desc or "").strip()
+        sapo_clean = _clean_article_paragraph(parser.sapo or meta_clean or "")
+        if sapo_clean and not has_vietnamese_text(sapo_clean, min_markers=2):
+            sapo_clean = ""
+
         clean_paras: list[str] = []
         for p in parser.paragraphs:
-            p_clean = strip_dateline_prefix(p)
-            p_clean = re.sub(
-                r"(?<!\.)\.(?=\s+[a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ])",
-                ",",
-                p_clean,
-            )
+            p_clean = _clean_article_paragraph(p)
             p_low = p_clean.lower()
-            if len(p_clean) < 40:
+            has_metric = bool(re.search(r"\d", p_clean)) and bool(
+                re.search(r"\b(?:đồng|triệu|tỷ|lít|kg|ron|e5|diesel)\b|%", p_low)
+            )
+            if len(p_clean) < (24 if has_metric else 35):
                 continue
             if len(p_clean) < 120 and _PIPE_BYLINE_PARA_RE.search(p_clean):
                 continue
@@ -650,21 +747,33 @@ def fetch_article_details(
                 continue
             if not has_vietnamese_text(p_clean, min_markers=2):
                 continue
+            if sapo_clean and _is_duplicate_text(p_clean, sapo_clean):
+                continue
             clean_paras.append(p_clean)
+
+        ordered_paras: list[str] = []
+        if sapo_clean:
+            ordered_paras.append(sapo_clean)
+        elif meta_clean and has_vietnamese_text(meta_clean, min_markers=2):
+            sapo_clean = _clean_article_paragraph(meta_clean)
+            ordered_paras.append(sapo_clean)
+        for p in clean_paras:
+            if not any(_is_duplicate_text(p, prev) for prev in ordered_paras):
+                ordered_paras.append(p)
 
         good_paras: list[str] = []
         total_len = 0
-        for p in clean_paras:
+        for p in ordered_paras:
             good_paras.append(p)
             total_len += len(p)
             if len(good_paras) >= max_paragraphs or total_len >= max_chars:
                 break
 
-        if prefer_actionable and len(clean_paras) > len(good_paras):
+        if prefer_actionable and len(ordered_paras) > len(good_paras):
             tail_candidates = [
-                p for p in clean_paras[len(good_paras) :] if _ACTIONABLE_HINT_RE.search(p)
+                p for p in ordered_paras[len(good_paras) :] if _ACTIONABLE_HINT_RE.search(p)
             ]
-            chosen_tail = tail_candidates[-1] if tail_candidates else clean_paras[-1]
+            chosen_tail = tail_candidates[-1] if tail_candidates else ordered_paras[-1]
             if chosen_tail not in good_paras:
                 good_paras.append(chosen_tail)
 
@@ -681,30 +790,43 @@ def fetch_article_details(
         excerpt = " ".join(good_paras).strip()
         chosen_excerpt = (
             excerpt
-            if len(excerpt) >= len(fallback_summary)
-            else (parser.meta_desc if len(parser.meta_desc) > len(fallback_summary) else fallback_summary)
+            if len(excerpt) >= len(clean_fallback)
+            else (meta_clean if len(meta_clean) > len(clean_fallback) else clean_fallback)
         )
+        full_text = "\n\n".join(ordered_paras[:35]).strip() or chosen_excerpt
+        resolved_sapo = sapo_clean or meta_clean or (ordered_paras[0] if ordered_paras else clean_fallback)
         return {
             "title": parser.h1_title or parser.og_title,
-            "summary": parser.meta_desc or fallback_summary or chosen_excerpt[:240],
+            "sapo": resolved_sapo,
+            "summary": resolved_sapo or clean_fallback or chosen_excerpt[:240],
             "excerpt": chosen_excerpt,
+            "full_text": full_text,
+            "paragraphs": ordered_paras[:35],
             "images": imgs,
         }
     except Exception as exc:
         logger.warning(f"[!] Không lấy được thân bài '{url}' ({exc}), dùng summary RSS.")
-        return {"title": "", "summary": fallback_summary, "excerpt": fallback_summary, "images": []}
+        return {
+            "title": "",
+            "sapo": clean_fallback,
+            "summary": clean_fallback,
+            "excerpt": clean_fallback,
+            "full_text": clean_fallback,
+            "paragraphs": [clean_fallback] if clean_fallback else [],
+            "images": [],
+        }
 
 
 def fetch_article_excerpt(
     url: str,
     fallback_summary: str,
     timeout: int = 10,
-    max_paragraphs: int = 3,
-    max_chars: int = 750,
+    max_paragraphs: int = 12,
+    max_chars: int = 3000,
     max_images: int = 10,
     prefer_actionable: bool = False,
 ) -> tuple[str, list[str]]:
-    """Fetch leading <p> paragraphs (plus actionable/tail paragraph for huong_a) and up to max_images."""
+    """Fetch Sapo + leading <p> paragraphs (plus actionable/tail paragraph for huong_a) and up to max_images."""
     details = fetch_article_details(
         url,
         fallback_summary=fallback_summary,
@@ -726,7 +848,7 @@ def build_item_from_url(
     summary: str = "",
     timeout: int = 10,
 ) -> dict[str, Any]:
-    """Build an enriched collector item directly from any article URL for realtime 1-click rendering."""
+    """Build an enriched collector item directly from any article URL for realtime 1-click or Draft rendering."""
     clean_url = (url or "").strip()
     if not clean_url.startswith("http"):
         raise ValueError(f"Link bài báo không hợp lệ: {url}")
@@ -739,8 +861,10 @@ def build_item_from_url(
         prefer_actionable=(track == "huong_a"),
     )
     resolved_title = (title or "").strip() or details["title"] or (trend_keyword or "").strip().lstrip("#") or "Tin mới hôm nay"
+    resolved_sapo = (details.get("sapo") or "").strip() or (summary or "").strip()
     resolved_excerpt = details["excerpt"] or summary or resolved_title
-    resolved_summary = (summary or "").strip() or details["summary"] or resolved_excerpt[:240]
+    resolved_full_text = details.get("full_text") or resolved_excerpt
+    resolved_summary = resolved_sapo or (summary or "").strip() or details["summary"] or resolved_excerpt[:240]
 
     candidate_imgs: list[str] = []
     seen_keys: set[str] = set()
@@ -759,8 +883,11 @@ def build_item_from_url(
         "source": domain,
         "source_type": "google_trends" if trend_keyword else "rss",
         "title": resolved_title,
+        "sapo": resolved_sapo,
         "summary": resolved_summary,
         "body_excerpt": resolved_excerpt,
+        "full_text": resolved_full_text,
+        "paragraphs": details.get("paragraphs") or [],
         "url": clean_url,
         "images": candidate_imgs,
         "published_str": datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M"),
@@ -771,14 +898,19 @@ def build_item_from_url(
 
 
 def _enrich_one_item(item: dict, timeout: int = 10) -> dict:
-    """Fetch article body excerpt and deduplicate valid image URLs for one item."""
-    excerpt, article_imgs = fetch_article_excerpt(
+    """Fetch Sapo, full body excerpt, and deduplicate valid image URLs for one item."""
+    details = fetch_article_details(
         item.get("url", ""),
-        item.get("summary", ""),
+        fallback_summary=item.get("summary", ""),
         timeout=timeout,
         prefer_actionable=(item.get("track") == "huong_a"),
     )
-    item["body_excerpt"] = excerpt
+    item["body_excerpt"] = details["excerpt"]
+    if details.get("sapo"):
+        item["sapo"] = details["sapo"]
+    if details.get("full_text"):
+        item["full_text"] = details["full_text"]
+    article_imgs = details["images"]
     merged: list[str] = []
     seen_keys: set[str] = set()
     for img_url in [*article_imgs, *item.get("images", [])]:

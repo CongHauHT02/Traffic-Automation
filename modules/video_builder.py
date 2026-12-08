@@ -429,10 +429,10 @@ def build_ass_subtitles(
                 "0,0,0,0,100,100,0,0,3,13,0,1,36,30,485,1\n"
             )
         else:
-            # Middle-right pointing cleanly at TikTok '+' follow icon without covering avatar
+            # Bottom-right directly under card edge, aligned horizontally with Facebook badge above subtitles
             badge_style_line = (
-                f"Style: FollowBadge,{font_name},30,&H00FFFFFF,&H00FFFFFF,&H550F172A,&H550F172A,"
-                "0,0,0,0,100,100,0,0,3,14,0,6,30,110,0,1\n"
+                f"Style: FollowBadge,{font_name},28,&H00FFFFFF,&H00FFFFFF,&H550F172A,&H550F172A,"
+                "0,0,0,0,100,100,0,0,3,13,0,3,30,36,485,1\n"
             )
 
     header = f"""[Script Info]
