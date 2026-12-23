@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ from modules.script_writer import (
     generate_script_package,
     load_affiliate_catalog,
 )
-from modules.video_builder import OUT_DIR, TEMP_DIR
+from modules.video_builder import OUT_DIR, TEMP_DIR, reset_edge_tts_circuit
 from auto_shorts import build_article_from_draft_package, build_article_from_url
 
 HOST = "127.0.0.1"
@@ -163,6 +164,7 @@ def _enqueue_job(kind: str, label: str, worker_fn) -> dict[str, Any]:
 
     def _runner() -> None:
         try:
+            reset_edge_tts_circuit()
             res = worker_fn()
             with _JOB_LOCK:
                 job_rec["status"] = "done"
@@ -192,9 +194,47 @@ def _enqueue_job(kind: str, label: str, worker_fn) -> dict[str, Any]:
     return dict(job_rec)
 
 
+_VOICE_PRESET_MAP: dict[str, dict[str, str]] = {
+    "edge_hoaimy": {"preferred": "edge", "voice": "vi-VN-HoaiMyNeural", "label": "Edge HoaiMy"},
+    "edge_namminh": {"preferred": "edge", "voice": "vi-VN-NamMinhNeural", "label": "Edge NamMinh"},
+    "viettel": {"preferred": "viettel", "voice": "vi-VN-HoaiMyNeural", "label": "Viettel AI"},
+    "fpt": {"preferred": "fpt", "voice": "vi-VN-HoaiMyNeural", "label": "FPT.AI"},
+}
+
+
+def _apply_runtime_audio_options(
+    cfg: dict[str, Any],
+    voice_preset: str | None = None,
+    tiktok_disable_music: bool | None = None,
+) -> dict[str, Any]:
+    """Return a runtime copy of cfg with Dashboard voice preset and TikTok music-mute options applied."""
+    runtime_cfg = copy.deepcopy(cfg)
+    tts_cfg = runtime_cfg.setdefault("tts_provider", {})
+    voice_cfg = runtime_cfg.setdefault("voice", {})
+    video_cfg = runtime_cfg.setdefault("video", {})
+
+    preset_key = (voice_preset or "").strip().lower()
+    preset = _VOICE_PRESET_MAP.get(preset_key)
+    if preset:
+        tts_cfg["preferred"] = preset["preferred"]
+        if preset["preferred"] == "edge":
+            voice_cfg["huong_a"] = preset["voice"]
+            voice_cfg["huong_b"] = preset["voice"]
+            voice_cfg["gold"] = preset["voice"]
+
+    if tiktok_disable_music is not None:
+        video_cfg["tiktok_disable_music"] = bool(tiktok_disable_music)
+    return runtime_cfg
+
+
 class RefreshRequest(BaseModel):
     force: bool = True
     min_traffic: int = 2000
+
+
+class BuildGoldRequest(BaseModel):
+    voice_preset: str = ""
+    tiktok_disable_music: bool | None = None
 
 
 class BuildArticleRequest(BaseModel):
@@ -204,6 +244,8 @@ class BuildArticleRequest(BaseModel):
     monetization_goal: str = ""
     product_hint: str = ""
     summary: str = ""
+    voice_preset: str = ""
+    tiktok_disable_music: bool | None = None
 
 
 class DraftRequest(BaseModel):
@@ -223,6 +265,8 @@ class BuildFromDraftRequest(BaseModel):
     cta_question: str = ""
     hashtags_tiktok: list[str] | str = []
     hashtags_fb: list[str] | str = []
+    voice_preset: str = ""
+    tiktok_disable_music: bool | None = None
 
 
 class OpenFolderRequest(BaseModel):
@@ -282,10 +326,18 @@ def api_refresh(req: RefreshRequest | None = None) -> JSONResponse:
 
 
 @app.post("/api/build-gold")
-def api_build_gold() -> JSONResponse:
+def api_build_gold(req: BuildGoldRequest | None = None) -> JSONResponse:
     with _STATE_LOCK:
         cached_gold = _DASHBOARD_CACHE.get("gold")
-    cfg = load_config()
+    payload = req or BuildGoldRequest()
+    cfg = _apply_runtime_audio_options(
+        load_config(),
+        voice_preset=payload.voice_preset,
+        tiktok_disable_music=payload.tiktok_disable_music,
+    )
+    voice_lbl = (_VOICE_PRESET_MAP.get((payload.voice_preset or "").strip().lower()) or {}).get("label", "mặc định")
+    tt_mute = bool(cfg.get("video", {}).get("tiktok_disable_music", True))
+    _append_ui_log(f"Cấu hình dựng Giá vàng: giọng={voice_lbl} | tiktok_disable_music={tt_mute}")
     job = _enqueue_job(
         kind="gold",
         label="Tạo Video Giá Vàng Realtime ngay lúc này",
@@ -345,7 +397,14 @@ def api_build_from_draft(req: BuildFromDraftRequest) -> JSONResponse:
     if not final_narration:
         raise HTTPException(status_code=400, detail="Lời đọc kịch bản (TTS) không được để trống.")
 
-    cfg = load_config()
+    cfg = _apply_runtime_audio_options(
+        load_config(),
+        voice_preset=req.voice_preset,
+        tiktok_disable_music=req.tiktok_disable_music,
+    )
+    voice_lbl = (_VOICE_PRESET_MAP.get((req.voice_preset or "").strip().lower()) or {}).get("label", "mặc định")
+    tt_mute = bool(cfg.get("video", {}).get("tiktok_disable_music", True))
+    _append_ui_log(f"Cấu hình dựng Bản nháp: giọng={voice_lbl} | tiktok_disable_music={tt_mute}")
     catalog = load_affiliate_catalog()
     script_pkg = build_script_package_from_draft(
         item=item,
@@ -373,7 +432,14 @@ def api_build_article(req: BuildArticleRequest) -> JSONResponse:
     if not clean_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Vui lòng dán link bài báo bắt đầu bằng http:// hoặc https://")
     label = req.title or req.trend_keyword or clean_url[:65]
-    cfg = load_config()
+    cfg = _apply_runtime_audio_options(
+        load_config(),
+        voice_preset=req.voice_preset,
+        tiktok_disable_music=req.tiktok_disable_music,
+    )
+    voice_lbl = (_VOICE_PRESET_MAP.get((req.voice_preset or "").strip().lower()) or {}).get("label", "mặc định")
+    tt_mute = bool(cfg.get("video", {}).get("tiktok_disable_music", True))
+    _append_ui_log(f"Cấu hình dựng Bài báo: giọng={voice_lbl} | tiktok_disable_music={tt_mute}")
     job = _enqueue_job(
         kind="article",
         label=f"Dựng video: {label}",
@@ -601,6 +667,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="meta">Giờ hiện tại: <strong id="clockNow">--:--:--</strong> • Cập nhật gần nhất: <strong id="lastRefresh">chưa tải</strong></div>
     </div>
     <div class="controls">
+      <label style="font-size:12px;color:var(--muted);">Giọng đọc:
+        <select id="voicePreset" onchange="syncAudioControlsLabel()">
+          <option value="edge_hoaimy" selected>Edge HoaiMy</option>
+          <option value="edge_namminh">Edge NamMinh</option>
+          <option value="viettel">Viettel AI</option>
+          <option value="fpt">FPT.AI</option>
+        </select>
+      </label>
+      <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;color:#fde68a;" title="Tắt nhạc nền riêng cho video_tiktok.mp4 để tránh bị TikTok quét bản quyền hoặc xóa tiếng; video_fb.mp4 vẫn giữ nhạc nền.">
+        <input type="checkbox" id="tiktokDisableMusic" checked> Xuất TikTok không nhạc nền (tránh bản quyền/xóa tiếng)
+      </label>
       <label style="font-size:12px;color:var(--muted);">Ngưỡng Trends:
         <select id="minTraffic">
           <option value="2000" selected>≥ 2.000 lượt tìm</option>
@@ -617,7 +694,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
   <div class="card" style="padding:14px 18px;">
     <div class="card-title" style="margin-bottom:8px;">
-      <h2>🎬 Tiến trình xuất video trực tiếp (Voice nữ HoaiMyNeural)</h2>
+      <h2>🎬 Tiến trình xuất video trực tiếp (<span id="activeVoiceLabel">Edge HoaiMy</span>)</h2>
       <span id="jobSummary" class="pill pill-blue">Sẵn sàng</span>
     </div>
     <div id="jobsList"></div>
@@ -896,8 +973,30 @@ async function refreshAll(force) {
   renderState(d);
 }
 
+function getAudioRuntimeOptions() {
+  const voiceEl = document.getElementById('voicePreset');
+  const muteEl = document.getElementById('tiktokDisableMusic');
+  return {
+    voice_preset: voiceEl ? voiceEl.value : 'edge_hoaimy',
+    tiktok_disable_music: muteEl ? Boolean(muteEl.checked) : true,
+  };
+}
+
+function syncAudioControlsLabel() {
+  const voiceEl = document.getElementById('voicePreset');
+  const labelEl = document.getElementById('activeVoiceLabel');
+  if (voiceEl && labelEl) {
+    const opt = voiceEl.options[voiceEl.selectedIndex];
+    labelEl.textContent = opt ? opt.textContent : 'Edge HoaiMy';
+  }
+}
+
 async function buildGoldVideo() {
-  const r = await fetch('/api/build-gold', { method: 'POST' });
+  const r = await fetch('/api/build-gold', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(getAudioRuntimeOptions())
+  });
   if (!r.ok) { alert('Lỗi khởi tạo job giá vàng'); return; }
   await pollJobs();
 }
@@ -1008,6 +1107,7 @@ async function submitDraftBuild() {
         cta_question: document.getElementById('draftEditCta').value.trim(),
         hashtags_tiktok: document.getElementById('draftEditTagsTt').value.trim(),
         hashtags_fb: document.getElementById('draftEditTagsFb').value.trim(),
+        ...getAudioRuntimeOptions(),
       })
     });
     const d = await r.json();
@@ -1032,7 +1132,8 @@ async function buildTrendItem(item) {
       title: item.title,
       monetization_goal: item.monetization_goal,
       product_hint: item.product_hint,
-      summary: item.snippet || ''
+      summary: item.snippet || '',
+      ...getAudioRuntimeOptions(),
     })
   });
   if (!r.ok) { const e = await r.json(); alert(e.detail || 'Lỗi'); return; }
@@ -1046,7 +1147,7 @@ async function buildCustomUrl() {
   const r = await fetch('/api/build-article', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ url, trend_keyword: trend })
+    body: JSON.stringify({ url, trend_keyword: trend, ...getAudioRuntimeOptions() })
   });
   if (!r.ok) { const e = await r.json(); alert(e.detail || 'Lỗi'); return; }
   await pollJobs();

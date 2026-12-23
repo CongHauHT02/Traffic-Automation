@@ -23,6 +23,7 @@ import edge_tts
 import requests
 
 from modules import BASE_DIR, PLATFORM_OUTPUT_FILES, get_logger, load_config, resolve_export_platforms
+from modules.collector import _image_dedup_key, _upgrade_cdn_image_url
 
 TEMP_DIR = BASE_DIR / "temp"
 FONTS_DIR = BASE_DIR / "assets" / "fonts"
@@ -64,8 +65,19 @@ def _resolve_runtime_keys(cfg: dict | None = None) -> dict[str, str]:
     def pick(env_name: str, secret_key: str, cfg_val: str = "") -> str:
         return (os.environ.get(env_name) or str(secrets.get(secret_key, "")) or str(cfg_val or "")).strip()
 
+    cfg_pref = str(tts_cfg.get("preferred", "")).strip().lower()
+    if cfg_pref and cfg_pref != "auto":
+        preferred_tts = cfg_pref
+    else:
+        preferred_tts = (
+            os.environ.get("TTS_PREFERRED")
+            or str(secrets.get("preferred", ""))
+            or cfg_pref
+            or "auto"
+        ).strip().lower()
+
     return {
-        "preferred_tts": (os.environ.get("TTS_PREFERRED") or str(secrets.get("preferred", "")) or str(tts_cfg.get("preferred", "auto"))).strip().lower(),
+        "preferred_tts": preferred_tts,
         "fpt_api_key": pick("FPT_API_KEY", "fpt_api_key", tts_cfg.get("fpt_api_key", "")),
         "fpt_voice": pick("FPT_TTS_VOICE", "fpt_voice", tts_cfg.get("fpt_voice", "banmai")) or "banmai",
         "viettel_token": pick("VIETTEL_TTS_TOKEN", "viettel_token", tts_cfg.get("viettel_token", "")),
@@ -973,6 +985,40 @@ def _build_sentence_events_from_audio(audio_path: Path, safe_text: str) -> list[
     return events
 
 
+def _normalize_external_tts_audio(raw_bytes: bytes, audio_path: Path, provider_tag: str) -> None:
+    """Save raw MP3 response to *_raw.mp3, trim silence, and normalize with _SOFT_COMP_AF to 48kHz mono PCM/MP3."""
+    audio_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_mp3 = audio_path.parent / f"{audio_path.stem}_{provider_tag}_raw.mp3"
+    trimmed_wav = audio_path.parent / f"{audio_path.stem}_{provider_tag}_trimmed.wav"
+    try:
+        raw_mp3.write_bytes(raw_bytes)
+        _trim_wav_silence(raw_mp3, trimmed_wav, tempo=1.0)
+        codec_args = ["-c:a", "pcm_s16le"] if audio_path.suffix.lower() == ".wav" else ["-b:a", "192k"]
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(trimmed_wav),
+                "-af",
+                _SOFT_COMP_AF,
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                *codec_args,
+                str(audio_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=45,
+        )
+    finally:
+        raw_mp3.unlink(missing_ok=True)
+        trimmed_wav.unlink(missing_ok=True)
+
+
 def _synthesize_fpt_ai(safe_text: str, audio_path: Path, api_key: str, voice: str = "banmai") -> list[dict]:
     """Optional FPT.AI v5 free-tier Vietnamese TTS provider (used only when fpt_api_key is configured)."""
     resp = requests.post(
@@ -992,7 +1038,7 @@ def _synthesize_fpt_ai(safe_text: str, audio_path: Path, api_key: str, voice: st
         dl = requests.get(audio_url, timeout=15)
         ctype = (dl.headers.get("content-type") or "").lower()
         if dl.status_code == 200 and len(dl.content) > 1000 and "json" not in ctype:
-            audio_path.write_bytes(dl.content)
+            _normalize_external_tts_audio(dl.content, audio_path, provider_tag="fpt")
             return _build_sentence_events_from_audio(audio_path, safe_text)
     raise RuntimeError("FPT.AI timeout khi chờ file audio async.")
 
@@ -1021,17 +1067,39 @@ def _synthesize_viettel_ai(
     ctype = (resp.headers.get("content-type") or "").lower()
     if "application/json" in ctype or len(resp.content) <= 1000:
         raise RuntimeError(f"Viettel AI trả lỗi hoặc audio rỗng ({resp.text[:160]})")
-    audio_path.write_bytes(resp.content)
+    _normalize_external_tts_audio(resp.content, audio_path, provider_tag="viettel")
     return _build_sentence_events_from_audio(audio_path, safe_text)
 
 
 _EDGE_TTS_CIRCUIT_OPEN = False
+_EDGE_TTS_CIRCUIT_OPENED_AT = 0.0
+_EDGE_TTS_CIRCUIT_COOLDOWN_SEC = 60.0
 
 
 def reset_edge_tts_circuit() -> None:
     """Reset module-level edge-tts circuit breaker flag."""
-    global _EDGE_TTS_CIRCUIT_OPEN
+    global _EDGE_TTS_CIRCUIT_OPEN, _EDGE_TTS_CIRCUIT_OPENED_AT
     _EDGE_TTS_CIRCUIT_OPEN = False
+    _EDGE_TTS_CIRCUIT_OPENED_AT = 0.0
+
+
+def _is_edge_tts_circuit_open() -> bool:
+    """Return True if circuit is open and still within cooldown; auto-reset after cooldown expires."""
+    global _EDGE_TTS_CIRCUIT_OPEN, _EDGE_TTS_CIRCUIT_OPENED_AT
+    if not _EDGE_TTS_CIRCUIT_OPEN:
+        return False
+    elapsed = time.monotonic() - _EDGE_TTS_CIRCUIT_OPENED_AT
+    if elapsed >= _EDGE_TTS_CIRCUIT_COOLDOWN_SEC:
+        logger.info(
+            f"  [*] Circuit breaker edge-tts đã hết thời gian chờ ({int(elapsed)}s >= {int(_EDGE_TTS_CIRCUIT_COOLDOWN_SEC)}s) -> tự động mở lại kết nối."
+        )
+        reset_edge_tts_circuit()
+        return False
+    remaining = max(1, int(_EDGE_TTS_CIRCUIT_COOLDOWN_SEC - elapsed))
+    logger.warning(
+        f"  [!] Circuit breaker edge-tts đang mở (còn ~{remaining}s cooldown), bỏ qua lần gọi này."
+    )
+    return True
 
 
 async def _synthesize_audio_clip(
@@ -1046,13 +1114,16 @@ async def _synthesize_audio_clip(
     use_review_fx: bool = False,
 ) -> list[dict]:
     """Synthesize a single TTS clip via (1) GPU clone -> (2) Viettel/FPT -> (3) edge-tts with 1006 backoff."""
-    global _EDGE_TTS_CIRCUIT_OPEN
+    global _EDGE_TTS_CIRCUIT_OPEN, _EDGE_TTS_CIRCUIT_OPENED_AT
 
     sentences = _split_sentences_clean(safe_text)
     cta_start_idx = _resolve_cta_start_index(sentences, cta_text=cta_text)
-    alt_voice = "vi-VN-HoaiMyNeural"
+    alt_voice = "vi-VN-NamMinhNeural" if "hoaimy" in (voice or "").lower() else "vi-VN-HoaiMyNeural"
     events: list[dict] = []
     synthesized = False
+
+    keys = _resolve_runtime_keys(config)
+    pref = keys["preferred_tts"]
 
     raw_clone_rel = str(
         (config.get("voice", {}) if isinstance(config.get("voice"), dict) else {}).get(
@@ -1064,7 +1135,7 @@ async def _synthesize_audio_clip(
     if not clone_sample.is_absolute():
         clone_sample = BASE_DIR / clone_sample
     clone_require_gpu = bool((config.get("voice", {}) or {}).get("clone_require_gpu", True))
-    if clone_sample.exists() and clone_sample.stat().st_size > 10_000:
+    if pref not in ("edge", "viettel", "fpt") and clone_sample.exists() and clone_sample.stat().st_size > 10_000:
         if not clone_require_gpu or _has_gpu_for_voice_clone():
             try:
                 events = _synthesize_voice_clone(
@@ -1077,7 +1148,7 @@ async def _synthesize_audio_clip(
                     cta_pause_sec=cta_pause_sec,
                 )
                 if audio_path.exists() and audio_path.stat().st_size > 1000:
-                    logger.info(f"  [*] Đã dùng giọng clone offline từ '{clone_sample.name}'.")
+                    logger.info(f"  [*] TTS provider=clone | Đã dùng giọng clone offline từ '{clone_sample.name}'.")
                     synthesized = True
             except Exception as exc:
                 logger.warning(f"  [!] Không thể clone giọng từ '{clone_sample.name}' ({exc}), chuyển về edge-tts.")
@@ -1085,8 +1156,6 @@ async def _synthesize_audio_clip(
         else:
             logger.info("  [*] Phát hiện voice_sample.wav nhưng máy không có GPU CUDA -> dùng edge-tts + EQ Review Phim.")
 
-    keys = _resolve_runtime_keys(config)
-    pref = keys["preferred_tts"]
     vn_order: list[str] = []
     if pref == "fpt":
         vn_order = ["fpt", "viettel"]
@@ -1095,7 +1164,11 @@ async def _synthesize_audio_clip(
 
     if not synthesized:
         for provider in vn_order:
-            if provider == "viettel" and keys["viettel_token"]:
+            if provider == "viettel":
+                if not keys["viettel_token"]:
+                    if pref == "viettel":
+                        logger.warning("  [!] Đã chọn Viettel AI nhưng chưa cấu hình viettel_token -> chuyển nguồn kế tiếp.")
+                    continue
                 try:
                     events = _synthesize_viettel_ai(
                         safe_text,
@@ -1104,13 +1177,17 @@ async def _synthesize_audio_clip(
                         voice=keys["viettel_voice"],
                     )
                     if audio_path.exists() and audio_path.stat().st_size > 1000:
-                        logger.info(f"  [*] Đã dùng giọng Viettel AI ({keys['viettel_voice']}).")
+                        logger.info(f"  [*] TTS provider=viettel | Đã dùng giọng Viettel AI ({keys['viettel_voice']}).")
                         synthesized = True
                         break
                 except Exception as exc:
                     logger.warning(f"  [!] Viettel AI TTS lỗi ({exc}), thử nguồn kế tiếp.")
                     audio_path.unlink(missing_ok=True)
-            elif provider == "fpt" and keys["fpt_api_key"]:
+            elif provider == "fpt":
+                if not keys["fpt_api_key"]:
+                    if pref == "fpt":
+                        logger.warning("  [!] Đã chọn FPT.AI nhưng chưa cấu hình fpt_api_key -> chuyển nguồn kế tiếp.")
+                    continue
                 try:
                     events = _synthesize_fpt_ai(
                         safe_text,
@@ -1119,26 +1196,34 @@ async def _synthesize_audio_clip(
                         voice=keys["fpt_voice"],
                     )
                     if audio_path.exists() and audio_path.stat().st_size > 1000:
-                        logger.info(f"  [*] Đã dùng giọng FPT.AI ({keys['fpt_voice']}).")
+                        logger.info(f"  [*] TTS provider=fpt | Đã dùng giọng FPT.AI ({keys['fpt_voice']}).")
                         synthesized = True
                         break
                 except Exception as exc:
                     logger.warning(f"  [!] FPT.AI TTS lỗi ({exc}), thử nguồn kế tiếp.")
                     audio_path.unlink(missing_ok=True)
 
-    if not synthesized and not _EDGE_TTS_CIRCUIT_OPEN:
+    if not synthesized and not _is_edge_tts_circuit_open():
         last_exc: Exception | None = None
         raw_edge_mp3 = audio_path.parent / f"{audio_path.stem}_edge_raw_tmp.mp3"
         attempts = [
             (voice, "WordBoundary", 0.0),
-            (voice, "SentenceBoundary", 2.5),
-            (voice, "WordBoundary", 5.0),
-            (alt_voice, "SentenceBoundary", 8.0),
+            (voice, "SentenceBoundary", 2.0),
+            (alt_voice, "WordBoundary", 4.0),
+            (alt_voice, "SentenceBoundary", 6.0),
         ]
+        total_attempts = len(attempts)
 
-        for active_voice, boundary_mode, delay_sec in attempts:
+        for attempt_idx, (active_voice, boundary_mode, delay_sec) in enumerate(attempts, start=1):
             if delay_sec > 0:
+                logger.info(
+                    f"  [*] Chờ {delay_sec:.1f}s trước lần thử edge-tts {attempt_idx}/{total_attempts} ({active_voice}/{boundary_mode})..."
+                )
                 await asyncio.sleep(delay_sec)
+            else:
+                logger.info(
+                    f"  [*] Thử edge-tts {attempt_idx}/{total_attempts} ({active_voice}/{boundary_mode})..."
+                )
             events = []
             try:
                 async def _fetch_tts() -> list[dict]:
@@ -1184,19 +1269,24 @@ async def _synthesize_audio_clip(
                     )
                     last_exc = None
                     synthesized = True
+                    reset_edge_tts_circuit()
+                    logger.info(f"  [*] TTS provider=edge | Đã dùng giọng edge-tts ({active_voice}, rate={rate}).")
                     break
+                raise RuntimeError("edge-tts trả về file audio rỗng hoặc quá ngắn")
             except Exception as exc:
                 last_exc = exc
                 logger.warning(
-                    f"  [!] edge-tts thử ({active_voice}/{boundary_mode}) lỗi: {str(exc) or type(exc).__name__}"
+                    f"  [!] edge-tts lần {attempt_idx}/{total_attempts} ({active_voice}/{boundary_mode}) lỗi: {str(exc) or type(exc).__name__}"
                 )
                 raw_edge_mp3.unlink(missing_ok=True)
                 audio_path.unlink(missing_ok=True)
 
         if last_exc is not None:
             _EDGE_TTS_CIRCUIT_OPEN = True
+            _EDGE_TTS_CIRCUIT_OPENED_AT = time.monotonic()
             logger.error(
-                "  [!] edge-tts lỗi liên tiếp 4 lần (bị mạng/server 1006 chặn). Không dùng giọng robot thay thế."
+                f"  [!] edge-tts lỗi liên tiếp {total_attempts} lần (bị mạng/server 1006 chặn). "
+                f"Tạm ngắt trong {int(_EDGE_TTS_CIRCUIT_COOLDOWN_SEC)}s và không dùng giọng robot thay thế."
             )
 
     if not synthesized:
@@ -1713,6 +1803,21 @@ def _validate_and_store_candidate(
     return img_path, w, h
 
 
+_VI_STOPWORDS = frozenset(
+    {
+        "của", "và", "là", "các", "những", "trong", "với", "cho", "được", "một",
+        "này", "khi", "từ", "đã", "để", "tại", "về", "có", "không", "như", "sau",
+        "trên", "theo", "bị", "do", "đến", "vào", "ra", "cũng", "nhưng", "rất",
+        "ảnh", "nguồn", "minh", "họa", "hình",
+    }
+)
+
+
+def _tokenize_vi_keywords(text: str) -> set[str]:
+    tokens = re.findall(r"\w+", (text or "").lower())
+    return {t for t in tokens if len(t) >= 2 and t not in _VI_STOPWORDS}
+
+
 def _download_validated_url(
     url: str,
     target_stem: Path,
@@ -1722,9 +1827,32 @@ def _download_validated_url(
     max_portrait_aspect: float,
     timeout: int = 10,
 ) -> tuple[Path, int, int] | None:
-    """Download an image URL safely and run the shared candidate validation pipeline."""
-    resp = requests.get(url, headers=HEADERS, timeout=timeout)
-    resp.raise_for_status()
+    """Download an image URL safely (trying upgraded CDN URL first with HTTP != 200 fallback) and validate it."""
+    upgraded_url = _upgrade_cdn_image_url(url)
+    resp = None
+    if upgraded_url != url:
+        try:
+            cand_resp = requests.get(upgraded_url, headers=HEADERS, timeout=timeout)
+            cand_ctype = (cand_resp.headers.get("content-type") or "").lower()
+            if (
+                cand_resp.status_code == 200
+                and (not cand_ctype or cand_ctype.startswith("image/"))
+                and "svg" not in cand_ctype
+                and "gif" not in cand_ctype
+                and len(cand_resp.content) >= 4096
+            ):
+                resp = cand_resp
+            else:
+                logger.info(
+                    f"  [IMG] CDN upgrade trả HTTP {cand_resp.status_code} hoặc nội dung không hợp lệ -> fallback URL gốc."
+                )
+        except Exception as exc:
+            logger.info(f"  [IMG] CDN upgrade lỗi ({exc}) -> fallback URL gốc.")
+
+    if resp is None:
+        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp.raise_for_status()
+
     ctype = (resp.headers.get("content-type") or "").lower()
     if ctype and not ctype.startswith("image/"):
         return None
@@ -1738,7 +1866,7 @@ def _download_validated_url(
         min_width=min_width,
         min_height=min_height,
         max_portrait_aspect=max_portrait_aspect,
-        source_label=url,
+        source_label=upgraded_url if resp.url == upgraded_url else url,
     )
 
 
@@ -1748,29 +1876,105 @@ def prepare_valid_images(
     min_width: int = 600,
     min_height: int = 300,
     max_images: int = 6,
-    max_portrait_aspect: float = 1.35,
+    max_portrait_aspect: float = 1.65,
     seen_hashes: set[str] | None = None,
+    image_meta: list[dict[str, str]] | None = None,
+    script_text: str = "",
+    fallback_min_width: int = 600,
 ) -> list[tuple[Path, int, int]]:
-    """Download candidate article images into temp/ with dedup, collage filter, and text-table rejection."""
-    valid: list[tuple[Path, int, int]] = []
-    hashes = seen_hashes if seen_hashes is not None else set()
-    for idx, url in enumerate(image_urls):
-        if len(valid) >= max_images:
-            break
+    """Download candidate article images with adaptive width (750->600), resolution priority, and caption-to-script ordering."""
+    caption_by_url: dict[str, str] = {}
+    caption_by_key: dict[str, str] = {}
+    for entry in image_meta or []:
+        if not isinstance(entry, dict):
+            continue
+        u = (entry.get("url") or "").strip()
+        cap = (entry.get("caption") or "").strip()
+        if not u:
+            continue
+        if cap:
+            caption_by_url[u] = cap
+            caption_by_key.setdefault(_image_dedup_key(u), cap)
+
+    urls = list(image_urls or [])
+    if not urls and image_meta:
+        urls = [(m.get("url") or "").strip() for m in image_meta if isinstance(m, dict) and (m.get("url") or "").strip()]
+
+    effective_min_w = min(min_width, fallback_min_width) if fallback_min_width > 0 else min_width
+    local_hashes: set[str] = set(seen_hashes) if seen_hashes is not None else set()
+
+    primary: list[tuple[Path, int, int, str]] = []
+    fallback: list[tuple[Path, int, int, str]] = []
+    for idx, url in enumerate(urls):
         try:
             res = _download_validated_url(
                 url=url,
                 target_stem=job_temp_dir / f"img_{idx}",
-                seen_hashes=hashes,
-                min_width=min_width,
+                seen_hashes=local_hashes,
+                min_width=effective_min_w,
                 min_height=min_height,
                 max_portrait_aspect=max_portrait_aspect,
             )
             if res:
-                valid.append(res)
+                img_path, w, h = res
+                cap = caption_by_url.get(url) or caption_by_key.get(_image_dedup_key(url), "")
+                if w >= min_width:
+                    primary.append((img_path, w, h, cap))
+                else:
+                    fallback.append((img_path, w, h, cap))
         except Exception as exc:
             logger.warning(f"  [!] Không tải được ảnh '{url[:60]}': {exc}")
-    return valid
+
+    if len(primary) >= 3 or not fallback:
+        chosen = primary
+        for fb_path, _, _, _ in fallback:
+            fb_path.unlink(missing_ok=True)
+    else:
+        logger.info(
+            f"  [IMG] Chỉ có {len(primary)} ảnh đạt >= {min_width}px -> tự hạ ngưỡng xuống {effective_min_w}px."
+        )
+        chosen = [*primary, *fallback]
+
+    chosen.sort(key=lambda rec: (1 if rec[1] >= min_width else 0, rec[1] * rec[2]), reverse=True)
+    kept = chosen[:max_images]
+    for drop_path, _, _, _ in chosen[max_images:]:
+        drop_path.unlink(missing_ok=True)
+
+    if seen_hashes is not None:
+        for img_path, _, _, _ in kept:
+            try:
+                seen_hashes.add(hashlib.sha256(img_path.read_bytes()).hexdigest())
+            except Exception:
+                pass
+
+    if script_text and any(rec[3] for rec in kept):
+        sentences = _split_sentences_clean(script_text) or [script_text]
+        sent_token_sets = [_tokenize_vi_keywords(s) for s in sentences]
+        all_script_tokens = set().union(*sent_token_sets) if sent_token_sets else set()
+        if all_script_tokens:
+            scored: list[tuple[int, int, int, tuple[Path, int, int, str]]] = []
+            any_match = False
+            for rec in kept:
+                cap_tokens = _tokenize_vi_keywords(rec[3])
+                total_hits = len(cap_tokens & all_script_tokens)
+                best_sent_idx = len(sent_token_sets)
+                if total_hits > 0:
+                    any_match = True
+                    best_sent_hits = 0
+                    for s_idx, s_tokens in enumerate(sent_token_sets):
+                        hits = len(cap_tokens & s_tokens)
+                        if hits > best_sent_hits:
+                            best_sent_hits = hits
+                            best_sent_idx = s_idx
+                scored.append((best_sent_idx, total_hits, rec[1] * rec[2], rec))
+            if any_match:
+                matched = [item for item in scored if item[1] > 0]
+                unmatched = [item for item in scored if item[1] == 0]
+                matched.sort(key=lambda item: (item[0], -item[1], -item[2]))
+                unmatched.sort(key=lambda item: -item[2])
+                kept = [item[3] for item in (*matched, *unmatched)]
+
+    return [(p, w, h) for p, w, h, _ in kept]
 
 
 def _search_pexels_urls(query: str, api_key: str, min_width: int, max_portrait_aspect: float) -> list[str]:
@@ -1958,10 +2162,10 @@ def _find_music_tracks() -> list[Path]:
     return sorted(tracks)
 
 
-def _fit_card_size(img_w: int, img_h: int, max_w: int = 1020, max_h: int = 960) -> tuple[int, int]:
-    """Compute even foreground card dimensions after 5%-per-side crop, bounded cleanly between TopHook and subtitles."""
-    cw = max(2, int(img_w * 0.90))
-    ch = max(2, int(img_h * 0.90))
+def _fit_card_size(img_w: int, img_h: int, max_w: int = 1020, max_h: int = 880) -> tuple[int, int]:
+    """Compute even foreground card dimensions after 2%-per-side crop, bounded cleanly between TopHook and subtitles."""
+    cw = max(2, int(img_w * 0.96))
+    ch = max(2, int(img_h * 0.96))
     scale = min(max_w / cw, max_h / ch)
     out_w = max(2, int(cw * scale) & ~1)
     out_h = max(2, int(ch * scale) & ~1)
@@ -1982,19 +2186,23 @@ def render_video(
     width = int(video_cfg.get("width", 1080))
     height = int(video_cfg.get("height", 1920))
     fps = int(video_cfg.get("fps", 30))
+    enable_music = bool(video_cfg.get("enable_music", True))
+    tiktok_disable_music = bool(video_cfg.get("tiktok_disable_music", True))
     music_vol = float(video_cfg.get("music_volume", 0.11))
     card_max_w = int(video_cfg.get("card_max_width", 1020))
-    card_max_h = int(video_cfg.get("card_max_height", 960))
+    card_max_h = int(video_cfg.get("card_max_height", 880))
 
     total_dur = voice_dur + 0.4
     bg_clips = _find_background_clips(track)
     music_tracks = _find_music_tracks()
+    is_tiktok_output = output_mp4.name.lower() == "video_tiktok.mp4" or "tiktok" in output_mp4.stem.lower()
+    use_music = bool(music_tracks) and enable_music and music_vol > 0 and not (is_tiktok_output and tiktok_disable_music)
 
     input_args: list[str] = []
     filter_parts: list[str] = []
     next_input_idx = 0
 
-    use_images = len(valid_images) >= 2 or (len(valid_images) >= 1 and not bg_clips)
+    use_images = len(valid_images) >= 1
 
     if use_images:
         if len(valid_images) >= 5:
@@ -2035,16 +2243,19 @@ def render_video(
                 pan_x_expr = f"(iw-iw/zoom)*(0.30+0.40*(on/{seg_frames}))"
                 pan_y_expr = "(ih-ih/zoom)/2"
 
+            if (img_h / max(1, img_w)) >= 0.85:
+                pan_y_expr = "(ih-ih/zoom)*0.25"
+
             filter_parts.append(
                 f"[{in_idx}:v]split=2[bg_raw{s_idx}][fg_raw{s_idx}];"
                 f"[bg_raw{s_idx}]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},boxblur=20:5,eq=brightness=-0.15:saturation=1.1,"
                 f"loop=loop={seg_frames - 1}:size=1:start=0,setpts=N/({fps}*TB),setsar=1[bg{s_idx}];"
-                f"[fg_raw{s_idx}]crop=iw*0.90:ih*0.90:iw*0.05:ih*0.05,"
+                f"[fg_raw{s_idx}]crop=iw*0.96:ih*0.96:iw*0.02:ih*0.02,"
                 f"scale={card_w * 2}:{card_h * 2}:flags=lanczos,"
                 f"zoompan=z='{zoom_expr}':x='{pan_x_expr}':y='{pan_y_expr}':"
-                f"d={seg_frames}:s={card_w}x{card_h}:fps={fps},setsar=1[fg{s_idx}];"
-                f"[bg{s_idx}][fg{s_idx}]overlay=(W-w)/2:(H-h)/2-20:shortest=1,setsar=1[vseg{s_idx}]"
+                f"d={seg_frames}:s={card_w}x{card_h}:fps={fps},unsharp=5:5:0.45:3:3:0.0,setsar=1[fg{s_idx}];"
+                f"[bg{s_idx}][fg{s_idx}]overlay=(W-w)/2:(H-h)/2-35:shortest=1,setsar=1[vseg{s_idx}]"
             )
             seg_labels.append(f"[vseg{s_idx}]")
 
@@ -2095,7 +2306,7 @@ def render_video(
     next_input_idx += 1
     input_args.extend(["-i", _rel_posix(voice_path)])
 
-    if music_tracks:
+    if use_music:
         music_path = random.choice(music_tracks)
         music_idx = next_input_idx
         next_input_idx += 1
@@ -2105,7 +2316,7 @@ def render_video(
         filter_parts.append(
             f"[{voice_idx}:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad=pad_dur=0.4[va];"
             f"[{music_idx}:a]volume={music_vol:.2f},afade=t=out:st={fade_start:.2f}:d=1.0[ma];"
-            f"[va][ma]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+            f"[va][ma]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
         )
     else:
         filter_parts.append(
@@ -2177,7 +2388,7 @@ def build_video_package(
 
     video_cfg = config.get("video", {})
     min_img_w = int(video_cfg.get("min_image_width", 600))
-    max_portrait_aspect = float(video_cfg.get("max_image_aspect_portrait", 1.35))
+    max_portrait_aspect = float(video_cfg.get("max_image_aspect_portrait", 1.65))
     target_img_count = max(1, int(video_cfg.get("target_image_count", 5)))
     font_name = _resolve_ass_font_name(video_cfg.get("font_file", "BeVietnamPro-ExtraBold.ttf"))
     active_platforms = resolve_export_platforms(config)
@@ -2250,6 +2461,9 @@ def build_video_package(
             max_images=max(target_img_count, 6),
             max_portrait_aspect=max_portrait_aspect,
             seen_hashes=seen_hashes,
+            image_meta=item.get("image_meta"),
+            script_text=body_disp,
+            fallback_min_width=600,
         )
         # Disable foreign stock injection by default: keep >=2 real article photos, otherwise fallback to backgrounds/ clips
         enable_stock_fallback = bool(video_cfg.get("enable_stock_fallback", False))
@@ -2272,9 +2486,18 @@ def build_video_package(
             out_mp4 = out_dir / mp4_name
             out_cap = out_dir / cap_name
             p_res = tts_bundle["platforms"][plat]
+            music_cnt = len(_find_music_tracks())
+            enable_music = bool(video_cfg.get("enable_music", True))
+            tiktok_disable_music = bool(video_cfg.get("tiktok_disable_music", True))
+            music_vol = float(video_cfg.get("music_volume", 0.11))
+            music_status = (
+                "off(tiktok)"
+                if plat == "tiktok" and tiktok_disable_music
+                else ("off" if (not enable_music or music_vol <= 0 or music_cnt == 0) else str(music_cnt))
+            )
             logger.info(
                 f"  [*] Render [{plat.upper()}]: voice={p_res['voice_dur']:.1f}s | valid_images={len(valid_images)} | "
-                f"bg_clips={len(_find_background_clips(track))} | music={len(_find_music_tracks())}"
+                f"bg_clips={len(_find_background_clips(track))} | music={music_status}"
             )
             render_video(
                 voice_path=p_res["voice_path"],

@@ -90,12 +90,14 @@
     "height": 1920,
     "fps": 30,
     "min_image_width": 600,
-    "max_image_aspect_portrait": 1.35,
+    "max_image_aspect_portrait": 1.65,
     "target_image_count": 5,
     "enable_stock_fallback": false,
     "min_article_images_before_stock": 2,
     "card_max_width": 1020,
-    "card_max_height": 960,
+    "card_max_height": 880,
+    "enable_music": true,
+    "tiktok_disable_music": true,
     "music_volume": 0.11,
     "font_file": "BeVietnamPro-ExtraBold.ttf",
     "pexels_api_key": "",
@@ -109,8 +111,8 @@
         "Hẹn gặp bạn ở bản tin cập nhật tiếp theo, góc nhìn của bạn về nhịp giá hôm nay thế nào?"
       ],
       "news_prefixes": [
-        "Bấm dấu cộng kế bên để đón tin nóng mỗi ngày",
-        "Lưu kênh để cập nhật nhanh chuyện đang hot mỗi ngày"
+        "Đó là những điểm đáng chú ý nhất",
+        "Cập nhật nhanh đến đây"
       ],
       "caption_footer": "Lưu kênh để cập nhật tin mới mỗi ngày!"
     },
@@ -126,5 +128,85 @@
       ],
       "caption_footer": "Theo dõi trang để cập nhật bản tin mới mỗi ngày!"
     }
+  },
+  "hot_ranker": {
+    "preferred_domains": [
+      "vnexpress.net",
+      "tuoitre.vn",
+      "dantri.com.vn",
+      "thanhnien.vn",
+      "vietnamnet.vn",
+      "cafef.vn",
+      "kenh14.vn"
+    ],
+    "blocked_domains": [
+      "bongda24h.vn",
+      "thethao247.vn",
+      "24h.com.vn/bong-da",
+      "xoso.com.vn",
+      "kqxs.vn",
+      "minhngoc.net.vn"
+    ],
+    "boost_keywords": [
+      "công sở",
+      "đời sống",
+      "giá vàng",
+      "sjc",
+      "xăng dầu",
+      "công nghệ",
+      "ai",
+      "iphone",
+      "giải trí",
+      "showbiz",
+      "chính sách",
+      "tiền lương",
+      "thuế",
+      "bảo hiểm",
+      "giao thông",
+      "phạt nguội",
+      "sức khỏe",
+      "thời tiết",
+      "bão",
+      "tài chính",
+      "lãi suất",
+      "bất động sản",
+      "metro",
+      "sân bay"
+    ],
+    "exclude_keywords": [
+      "trực tiếp bóng đá",
+      "tỷ số",
+      "tỉ số",
+      "bảng xếp hạng bóng đá",
+      "lịch thi đấu",
+      "kết quả bóng đá",
+      "soi kèo",
+      "nhận định bóng đá",
+      "premier league",
+      "champions league",
+      "la liga",
+      "serie a",
+      "bundesliga",
+      "ngoại hạng anh",
+      "xổ số",
+      "kqxs",
+      "vietlott",
+      "số đề",
+      "lô tô",
+      "vs "
+    ],
+    "most_viewed_rss": [
+      {
+        "name": "vnexpress_xem_nhieu",
+        "url": "https://vnexpress.net/rss/tin-xem-nhieu.rss"
+      },
+      {
+        "name": "vnexpress_noi_bat",
+        "url": "https://vnexpress.net/rss/tin-noi-bat.rss"
+      }
+    ],
+    "min_valid_images": 1,
+    "default_window_hours": 4.0,
+    "morning_window_hours": 9.0
   }
 }

@@ -599,8 +599,8 @@ _HOWTO_KEYWORDS_RE = re.compile(
 _DEFAULT_PLATFORM_NEWS_CTA = {
     "tiktok": {
         "news_prefixes": (
-            "Bấm dấu cộng kế bên để đón tin nóng mỗi ngày",
-            "Lưu kênh để cập nhật nhanh chuyện đang hot mỗi ngày",
+            "Đó là những điểm đáng chú ý nhất",
+            "Cập nhật nhanh đến đây",
         ),
         "caption_footer": "Lưu kênh để cập nhật tin mới mỗi ngày!",
     },
@@ -612,6 +612,10 @@ _DEFAULT_PLATFORM_NEWS_CTA = {
         "caption_footer": "Theo dõi trang để cập nhật bản tin mới mỗi ngày!",
     },
 }
+_LEGACY_NEWS_CTA_PREFIXES = (
+    "Bấm dấu cộng kế bên để đón tin nóng mỗi ngày",
+    "Lưu kênh để cập nhật nhanh chuyện đang hot mỗi ngày",
+)
 _DEFAULT_NEWS_CTA_PREFIXES = _DEFAULT_PLATFORM_NEWS_CTA["tiktok"]["news_prefixes"]
 _DEFAULT_CAPTION_FOOTER = _DEFAULT_PLATFORM_NEWS_CTA["tiktok"]["caption_footer"]
 _CTA_STATE_PATH = BASE_DIR / "data" / "cta_state.json"
@@ -841,12 +845,14 @@ def _get_platform_cta_cfg(cfg: dict | None, platform: str) -> dict:
     plat_block = cta_root.get(plat)
     defaults = _DEFAULT_PLATFORM_NEWS_CTA[plat]
     if isinstance(plat_block, dict):
+        raw_prefixes = plat_block.get("news_prefixes")
         return {
-            "news_prefixes": plat_block.get("news_prefixes") or defaults["news_prefixes"],
+            "news_prefixes": raw_prefixes if isinstance(raw_prefixes, list) else defaults["news_prefixes"],
             "caption_footer": plat_block.get("caption_footer") or defaults["caption_footer"],
         }
+    raw_root_prefixes = cta_root.get("news_prefixes")
     return {
-        "news_prefixes": cta_root.get("news_prefixes") or defaults["news_prefixes"],
+        "news_prefixes": raw_root_prefixes if isinstance(raw_root_prefixes, list) else defaults["news_prefixes"],
         "caption_footer": cta_root.get("caption_footer") or defaults["caption_footer"],
     }
 
@@ -880,10 +886,14 @@ def _advance_news_prefix_index(
 
 def _pick_platform_news_prefix(platform: str, prefix_idx: int, cfg: dict | None = None) -> str:
     p_cfg = _get_platform_cta_cfg(cfg, platform)
-    pool = [str(p).strip().rstrip(",.") for p in p_cfg["news_prefixes"] if str(p).strip()]
-    if not pool:
-        pool = list(_DEFAULT_PLATFORM_NEWS_CTA["facebook" if platform == "facebook" else "tiktok"]["news_prefixes"])
-    return pool[prefix_idx % len(pool)]
+    raw_pool = p_cfg.get("news_prefixes")
+    if isinstance(raw_pool, (list, tuple)):
+        if len(raw_pool) == 0:
+            return ""
+        pool = [str(p).strip().rstrip(",.") for p in raw_pool]
+        return pool[prefix_idx % len(pool)]
+    defaults = list(_DEFAULT_PLATFORM_NEWS_CTA["facebook" if platform == "facebook" else "tiktok"]["news_prefixes"])
+    return defaults[prefix_idx % len(defaults)] if defaults else ""
 
 
 def _sanitize_policy_cta(text: str) -> str:
@@ -893,10 +903,12 @@ def _sanitize_policy_cta(text: str) -> str:
 
 def _strip_existing_channel_prefix(text: str) -> str:
     cleaned = _sanitize_policy_cta(text)
+    known_prefixes: list[str] = list(_LEGACY_NEWS_CTA_PREFIXES)
     for plat in ("tiktok", "facebook"):
-        for p in _DEFAULT_PLATFORM_NEWS_CTA[plat]["news_prefixes"]:
-            if cleaned.lower().startswith(p.lower()):
-                cleaned = cleaned[len(p) :].lstrip(" ,.:;-")
+        known_prefixes.extend(_DEFAULT_PLATFORM_NEWS_CTA[plat]["news_prefixes"])
+    for p in known_prefixes:
+        if p and cleaned.lower().startswith(p.lower()):
+            cleaned = cleaned[len(p) :].lstrip(" ,.:;-")
     return cleaned
 
 
@@ -906,11 +918,14 @@ def _compose_platform_cta(
     prefix_idx: int,
     cfg: dict | None = None,
 ) -> str:
-    """Pair a contextual open question with the platform's rotating policy-safe follow reminder."""
+    """Pair a contextual open question with the platform's rotating policy-safe transition prefix."""
     prefix = _pick_platform_news_prefix(platform, prefix_idx, cfg=cfg)
     body_q = _strip_existing_channel_prefix(question_or_cta)
     if not body_q:
         body_q = "bạn nghĩ sao về thông tin này?"
+
+    if not prefix:
+        return body_q[0].upper() + body_q[1:]
 
     first_tok = body_q.split(" ", 1)[0]
     if len(first_tok) > 1 and not first_tok.isupper():
@@ -1305,6 +1320,11 @@ def _clean_hashtags(
         if t_low not in seen_low:
             seen_low.add(t_low)
             cleaned.append(t)
+
+    if plat == "tiktok" and item.get("matched_tiktok_hashtag"):
+        matched_tt = re.sub(r"\s+", "", str(item.get("matched_tiktok_hashtag") or "").strip())
+        if matched_tt:
+            _add(matched_tt)
 
     for t in specific[:3]:
         _add(t)

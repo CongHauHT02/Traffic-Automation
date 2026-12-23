@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
+import os
 import re
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -28,7 +32,11 @@ REALTIME_STATE_PATH = BASE_DIR / "data" / "realtime_state.json"
 CACHE_TTL_SECONDS = 180  # 3-minute light cache unless force=True
 
 GOOGLE_TRENDS_VN_RSS = "https://trends.google.com/trending/rss?geo=VN"
-TIKTOK_CC_HASHTAG_URL = "https://ads.tiktok.com/business/creativecenter/inspiration/popular/hashtag/pc/en?period=7"
+TIKTOK_CC_HASHTAG_URL = (
+    "https://ads.tiktok.com/creative/creativeCenter/trends/hashtag"
+    "?locale=vi&deviceType=pc&region=VN&period=7"
+)
+TIKTOK_STATE_PATH = BASE_DIR / "config" / "tiktok_state.json"
 
 _AFFILIATE_TOPIC_RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
@@ -310,34 +318,71 @@ def _parse_tiktok_sound_list(payload: dict[str, Any], top_n: int = 8) -> list[di
     return sounds
 
 
+def _resolve_tiktok_storage_state(state_path: Path = TIKTOK_STATE_PATH) -> tuple[Path | None, Path | None]:
+    """Resolve TikTok storage_state from env TIKTOK_STORAGE_STATE_B64 -> local config/tiktok_state.json -> None."""
+    b64_val = (os.environ.get("TIKTOK_STORAGE_STATE_B64") or "").strip()
+    if b64_val:
+        try:
+            decoded = base64.b64decode("".join(b64_val.split()))
+            if decoded.startswith(b"\x1f\x8b"):
+                decoded = gzip.decompress(decoded)
+            json.loads(decoded.decode("utf-8"))
+            tmp = tempfile.NamedTemporaryFile(mode="wb", suffix="_tiktok_state.json", delete=False)
+            try:
+                tmp.write(decoded)
+            finally:
+                tmp.close()
+            tmp_path = Path(tmp.name)
+            return tmp_path, tmp_path
+        except Exception as exc:
+            logger.warning(f"[!] TIKTOK_STORAGE_STATE_B64 không hợp lệ ({exc}) -> thử file cục bộ.")
+
+    if state_path.exists() and state_path.stat().st_size > 20:
+        try:
+            json.loads(state_path.read_text(encoding="utf-8"))
+            return state_path, None
+        except Exception as exc:
+            logger.warning(f"[!] File {state_path.name} không hợp lệ ({exc}) -> chạy ẩn danh.")
+
+    return None, None
+
+
 def fetch_tiktok_realtime(
     top_n: int = 15,
-    timeout_ms: int = 20_000,
+    timeout_ms: int = 45_000,
     blacklist_patterns: list[tuple[str, re.Pattern]] | None = None,
+    state_path: Path = TIKTOK_STATE_PATH,
 ) -> dict[str, Any]:
     """Fetch TikTok Creative Center VN rising hashtags (+ optional trending sounds) via Playwright headless."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         logger.info("[*] Máy chưa cài Playwright -> bỏ qua nguồn TikTok Creative Center.")
-        return {"hashtags": [], "sounds": [], "status": "playwright_missing"}
+        return {"hashtags": [], "sounds": [], "status": "playwright_missing", "session_expired": False}
 
     bl_patterns = blacklist_patterns if blacklist_patterns is not None else load_blacklist()
     hashtags: list[dict[str, Any]] = []
     sounds: list[dict[str, Any]] = []
+    dom_has_login_prompt = False
+
+    storage_state_path, temp_state_path = _resolve_tiktok_storage_state(state_path)
+    used_auth = storage_state_path is not None
 
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             try:
-                ctx = browser.new_context(
-                    locale="vi-VN",
-                    timezone_id="Asia/Ho_Chi_Minh",
-                    user_agent=(
+                ctx_kwargs: dict[str, Any] = {
+                    "locale": "vi-VN",
+                    "timezone_id": "Asia/Ho_Chi_Minh",
+                    "user_agent": (
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                     ),
-                )
+                }
+                if used_auth and storage_state_path is not None:
+                    ctx_kwargs["storage_state"] = str(storage_state_path)
+                ctx = browser.new_context(**ctx_kwargs)
                 page = ctx.new_page()
 
                 def _on_response(resp) -> None:
@@ -396,13 +441,49 @@ def fetch_tiktok_realtime(
                         )
                         if len(hashtags) >= top_n:
                             break
+
+                try:
+                    dom_has_login_prompt = bool(
+                        page.evaluate(
+                            """() => {
+                                const loginRe = /^(đăng nhập|log\\s*in|sign\\s*in)$/i;
+                                const bannerRe = /(đăng nhập để xem thêm|log\\s*in to view more|sign\\s*in to see more)/i;
+                                const els = document.querySelectorAll('button, a, [role="button"]');
+                                for (const el of els) {
+                                    const rect = el.getBoundingClientRect();
+                                    if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+                                    const txt = (el.textContent || '').trim().replace(/\\s+/g, ' ');
+                                    if (loginRe.test(txt)) return true;
+                                }
+                                const bodyTxt = (document.body?.innerText || '').slice(0, 8000);
+                                return bannerRe.test(bodyTxt);
+                            }"""
+                        )
+                    )
+                except Exception:
+                    dom_has_login_prompt = False
             finally:
                 browser.close()
     except Exception as exc:
         logger.warning(f"[!] TikTok Creative Center Playwright lỗi ({exc}) -> tiếp tục giữ dữ liệu Google Trends.")
-        return {"hashtags": [], "sounds": [], "status": f"error: {exc}"}
+        return {"hashtags": [], "sounds": [], "status": f"error: {exc}", "session_expired": False}
+    finally:
+        if temp_state_path is not None:
+            temp_state_path.unlink(missing_ok=True)
 
-    return {"hashtags": hashtags[:top_n], "sounds": sounds, "status": "ok" if hashtags else "empty_or_blocked"}
+    session_expired = bool(used_auth and (dom_has_login_prompt or len(hashtags) <= 3))
+    if session_expired:
+        logger.warning(
+            "[!] Phiên đăng nhập TikTok Creative Center có vẻ đã hết hạn (hiện nút Đăng nhập hoặc <= 3 hashtag) "
+            "-> chạy lại tools/save_tiktok_session.py để cập nhật."
+        )
+
+    return {
+        "hashtags": hashtags[:top_n],
+        "sounds": sounds,
+        "status": "ok" if hashtags else "empty_or_blocked",
+        "session_expired": session_expired,
+    }
 
 
 def get_realtime_snapshot(
@@ -456,6 +537,7 @@ def get_realtime_snapshot(
         "tiktok_hashtags": tiktok_res["hashtags"],
         "tiktok_sounds": tiktok_res["sounds"],
         "tiktok_status": tiktok_res["status"],
+        "tiktok_session_expired": bool(tiktok_res.get("session_expired", False)),
     }
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")

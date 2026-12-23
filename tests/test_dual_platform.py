@@ -714,6 +714,635 @@ class TestDualPlatform(unittest.TestCase):
         for ui_marker in ("Soạn Nháp &amp; Sửa", "Dựng Nhanh", "Cột trái", "Cột phải", "Ước tính", "Xuất 2 Video (TikTok + FB)"):
             self.assertIn(ui_marker, dash_html)
 
+    def test_music_toggle_tiktok_and_alimiter_in_render_commands(self) -> None:
+        captured_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            returncode = 0
+            stderr = ""
+
+        def _capture_run(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            return _FakeProc()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            voice_p = tmp_p / "voice.mp3"
+            ass_p = tmp_p / "subs.ass"
+            slide_p = tmp_p / "slide.png"
+            music_p = tmp_p / "bgm.mp3"
+            for p in (voice_p, ass_p, slide_p, music_p):
+                p.write_bytes(b"FAKE")
+
+            with (
+                patch.object(video_builder, "_rel_posix", side_effect=lambda p: Path(p).as_posix()),
+                patch.object(gold_realtime, "_rel_posix", side_effect=lambda p: Path(p).as_posix()),
+                patch.object(video_builder, "_find_music_tracks", return_value=[music_p]),
+                patch.object(gold_realtime, "_find_music_tracks", return_value=[music_p]),
+                patch.object(video_builder, "_find_background_clips", return_value=[]),
+                patch.object(video_builder, "detect_video_encoder", return_value=("libx264", ["-c:v", "libx264"])),
+                patch.object(gold_realtime, "detect_video_encoder", return_value=("libx264", ["-c:v", "libx264"])),
+                patch.object(video_builder.subprocess, "run", side_effect=_capture_run),
+                patch.object(gold_realtime.subprocess, "run", side_effect=_capture_run),
+            ):
+                base_cfg = {
+                    "video": {
+                        "width": 1080,
+                        "height": 1920,
+                        "fps": 30,
+                        "enable_music": True,
+                        "tiktok_disable_music": True,
+                        "music_volume": 0.11,
+                    }
+                }
+                # 1) TikTok muted by default, FB keeps music + alimiter
+                video_builder.render_video(voice_p, ass_p, tmp_p / "video_tiktok.mp4", "huong_b", [], base_cfg, 5.0)
+                video_builder.render_video(voice_p, ass_p, tmp_p / "video_fb.mp4", "huong_b", [], base_cfg, 5.0)
+                # 2) TikTok with tiktok_disable_music=False gets music + alimiter
+                cfg_tt_on = {"video": {**base_cfg["video"], "tiktok_disable_music": False}}
+                video_builder.render_video(voice_p, ass_p, tmp_p / "video_tiktok.mp4", "huong_b", [], cfg_tt_on, 5.0)
+                # 3) enable_music=False disables music for FB too
+                cfg_off = {"video": {**base_cfg["video"], "enable_music": False}}
+                video_builder.render_video(voice_p, ass_p, tmp_p / "video_fb.mp4", "huong_b", [], cfg_off, 5.0)
+                # 4) Gold renderer: TikTok muted, FB gets music + alimiter
+                gold_realtime._render_gold_mp4([slide_p], voice_p, ass_p, tmp_p / "video_tiktok.mp4", 5.0, base_cfg)
+                gold_realtime._render_gold_mp4([slide_p], voice_p, ass_p, tmp_p / "video_fb.mp4", 5.0, base_cfg)
+
+        def _fc(cmd: list[str]) -> str:
+            return cmd[cmd.index("-filter_complex") + 1]
+
+        self.assertNotIn("amix=", _fc(captured_cmds[0]))
+        self.assertIn("amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]", _fc(captured_cmds[1]))
+        self.assertIn("amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]", _fc(captured_cmds[2]))
+        self.assertNotIn("amix=", _fc(captured_cmds[3]))
+        self.assertNotIn("amix=", _fc(captured_cmds[4]))
+        self.assertIn("amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]", _fc(captured_cmds[5]))
+
+    def test_viettel_and_fpt_audio_normalized_to_48k_mono_pcm_wav(self) -> None:
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+            if has_ffmpeg:
+                sample_mp3 = tmp_p / "source.mp3"
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=440:duration=1.2",
+                        "-ar",
+                        "22050",
+                        "-ac",
+                        "2",
+                        "-b:a",
+                        "128k",
+                        str(sample_mp3),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                )
+                mp3_bytes = sample_mp3.read_bytes()
+            else:
+                mp3_bytes = b"ID3" + b"\x00" * 2048
+
+            class _FakeAudioResp:
+                status_code = 200
+                headers = {"content-type": "audio/mpeg"}
+                content = mp3_bytes
+                text = ""
+
+                def raise_for_status(self) -> None:
+                    return None
+
+            class _FakeFptPostResp:
+                status_code = 200
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def json(self) -> dict:
+                    return {"async": "https://fake.fpt.ai/audio.mp3"}
+
+            viettel_wav = tmp_p / "viettel_out.wav"
+            fpt_wav = tmp_p / "fpt_out.wav"
+
+            if has_ffmpeg:
+                with patch.object(video_builder.requests, "post", return_value=_FakeAudioResp()):
+                    v_events = video_builder._synthesize_viettel_ai("Xin chào Việt Nam.", viettel_wav, token="tok", voice="hn-quynhanh")
+                with (
+                    patch.object(video_builder.requests, "post", return_value=_FakeFptPostResp()),
+                    patch.object(video_builder.requests, "get", return_value=_FakeAudioResp()),
+                    patch.object(video_builder.time, "sleep", return_value=None),
+                ):
+                    f_events = video_builder._synthesize_fpt_ai("Xin chào Việt Nam.", fpt_wav, api_key="key", voice="banmai")
+
+                self.assertTrue(v_events)
+                self.assertTrue(f_events)
+                for out_wav in (viettel_wav, fpt_wav):
+                    self.assertTrue(out_wav.exists())
+                    with wave.open(str(out_wav), "rb") as wf:
+                        self.assertEqual(wf.getnchannels(), 1)
+                        self.assertEqual(wf.getframerate(), 48000)
+                        self.assertEqual(wf.getsampwidth(), 2)
+                    self.assertEqual(list(tmp_p.glob("*_raw.mp3")), [])
+            else:
+                trim_calls: list[tuple[str, float]] = []
+                ffmpeg_cmds: list[list[str]] = []
+
+                def _fake_trim(src_path: Path, dst_wav: Path, tempo: float = 1.0, review_pitch_tempo: bool = False) -> None:
+                    self.assertTrue(src_path.name.endswith("_raw.mp3"))
+                    self.assertEqual(src_path.read_bytes(), mp3_bytes)
+                    trim_calls.append((src_path.name, tempo))
+                    _write_silence_wav(dst_wav, 1.0, sample_rate=48000)
+
+                def _fake_ffmpeg(cmd, **kwargs):
+                    ffmpeg_cmds.append(list(cmd))
+                    _write_silence_wav(Path(cmd[-1]), 1.0, sample_rate=48000)
+
+                with (
+                    patch.object(video_builder.requests, "post", return_value=_FakeAudioResp()),
+                    patch.object(video_builder, "_trim_wav_silence", side_effect=_fake_trim),
+                    patch.object(video_builder.subprocess, "run", side_effect=_fake_ffmpeg),
+                    patch.object(video_builder, "_build_sentence_events_from_audio", return_value=[{"start": 0.0, "end": 1.0, "text": "Xin chào Việt Nam."}]),
+                ):
+                    v_events = video_builder._synthesize_viettel_ai("Xin chào Việt Nam.", viettel_wav, token="tok", voice="hn-quynhanh")
+
+                with (
+                    patch.object(video_builder.requests, "post", return_value=_FakeFptPostResp()),
+                    patch.object(video_builder.requests, "get", return_value=_FakeAudioResp()),
+                    patch.object(video_builder.time, "sleep", return_value=None),
+                    patch.object(video_builder, "_trim_wav_silence", side_effect=_fake_trim),
+                    patch.object(video_builder.subprocess, "run", side_effect=_fake_ffmpeg),
+                    patch.object(video_builder, "_build_sentence_events_from_audio", return_value=[{"start": 0.0, "end": 1.0, "text": "Xin chào Việt Nam."}]),
+                ):
+                    f_events = video_builder._synthesize_fpt_ai("Xin chào Việt Nam.", fpt_wav, api_key="key", voice="banmai")
+
+                self.assertTrue(v_events)
+                self.assertTrue(f_events)
+                self.assertEqual(len(trim_calls), 2)
+                self.assertTrue(all(t == 1.0 for _, t in trim_calls))
+                self.assertEqual(len(ffmpeg_cmds), 2)
+                for cmd in ffmpeg_cmds:
+                    self.assertIn(video_builder._SOFT_COMP_AF, cmd)
+                    self.assertIn("48000", cmd)
+                    self.assertIn("1", cmd)
+                    self.assertIn("pcm_s16le", cmd)
+                self.assertEqual(list(tmp_p.glob("*_raw.mp3")), [])
+                self.assertEqual(list(tmp_p.glob("*_trimmed.wav")), [])
+
+    def test_tts_provider_selection_and_logging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            audio_p = tmp_p / "clip.wav"
+
+            def _fake_viettel(safe_text, audio_path, token, voice="hn-quynhanh"):
+                _write_silence_wav(audio_path, 0.5, sample_rate=48000)
+                return [{"start": 0.0, "end": 0.5, "text": safe_text}]
+
+            def _fake_fpt(safe_text, audio_path, api_key, voice="banmai"):
+                _write_silence_wav(audio_path, 0.5, sample_rate=48000)
+                return [{"start": 0.0, "end": 0.5, "text": safe_text}]
+
+            # 1) preferred='viettel' logs provider=viettel
+            cfg_vt = {"tts_provider": {"preferred": "viettel", "viettel_token": "tok_v", "fpt_api_key": "key_f"}}
+            with (
+                patch.object(video_builder, "_synthesize_viettel_ai", side_effect=_fake_viettel),
+                patch.object(video_builder, "_synthesize_fpt_ai", side_effect=_fake_fpt),
+                self.assertLogs(video_builder.logger, level="INFO") as cm_vt,
+            ):
+                asyncio.run(video_builder._synthesize_audio_clip("Xin chào.", "vi-VN-HoaiMyNeural", "+0%", audio_p, cfg_vt))
+            self.assertTrue(any("TTS provider=viettel" in msg for msg in cm_vt.output))
+
+            # 2) preferred='fpt' logs provider=fpt
+            cfg_fpt = {"tts_provider": {"preferred": "fpt", "viettel_token": "tok_v", "fpt_api_key": "key_f"}}
+            with (
+                patch.object(video_builder, "_synthesize_viettel_ai", side_effect=_fake_viettel),
+                patch.object(video_builder, "_synthesize_fpt_ai", side_effect=_fake_fpt),
+                self.assertLogs(video_builder.logger, level="INFO") as cm_fpt,
+            ):
+                asyncio.run(video_builder._synthesize_audio_clip("Xin chào.", "vi-VN-HoaiMyNeural", "+0%", audio_p, cfg_fpt))
+            self.assertTrue(any("TTS provider=fpt" in msg for msg in cm_fpt.output))
+
+            # 3) preferred='edge' skips Viettel/FPT even when keys exist, and logs provider=edge
+            class _FakeComm:
+                def __init__(self, text, voice, **kwargs):
+                    self.text = text
+
+                async def stream(self):
+                    yield {"type": "audio", "data": b"MP3" * 600}
+                    yield {"type": "WordBoundary", "offset": 0, "duration": 5_000_000, "text": "Xin"}
+
+            def _fake_expand(raw_mp3, events, sentences, out_mp3, **kwargs):
+                _write_silence_wav(out_mp3, 0.5, sample_rate=48000)
+                raw_mp3.unlink(missing_ok=True)
+                return events
+
+            cfg_edge = {"tts_provider": {"preferred": "edge", "viettel_token": "tok_v", "fpt_api_key": "key_f"}}
+            video_builder.reset_edge_tts_circuit()
+            with (
+                patch.object(video_builder, "_synthesize_viettel_ai", side_effect=AssertionError("Must not call Viettel when edge selected")),
+                patch.object(video_builder, "_synthesize_fpt_ai", side_effect=AssertionError("Must not call FPT when edge selected")),
+                patch.object(video_builder.edge_tts, "Communicate", side_effect=_FakeComm),
+                patch.object(video_builder, "_expand_edge_audio_pauses", side_effect=_fake_expand),
+                self.assertLogs(video_builder.logger, level="INFO") as cm_edge,
+            ):
+                asyncio.run(video_builder._synthesize_audio_clip("Xin chào.", "vi-VN-NamMinhNeural", "+0%", audio_p, cfg_edge))
+            self.assertTrue(any("TTS provider=edge" in msg and "vi-VN-NamMinhNeural" in msg for msg in cm_edge.output))
+
+    def test_soft_tiktok_cta_and_empty_prefix_support(self) -> None:
+        tt_prefixes = script_writer._DEFAULT_PLATFORM_NEWS_CTA["tiktok"]["news_prefixes"]
+        for p in tt_prefixes:
+            self.assertNotIn("bấm dấu cộng", p.lower())
+        for p in self.cfg["cta"]["tiktok"]["news_prefixes"]:
+            self.assertNotIn("bấm dấu cộng", p.lower())
+
+        empty_cfg = {"cta": {"tiktok": {"news_prefixes": []}}}
+        cta_only_q = script_writer._compose_platform_cta(
+            "bạn nghĩ sao về thông tin này?",
+            platform="tiktok",
+            prefix_idx=0,
+            cfg=empty_cfg,
+        )
+        self.assertEqual(cta_only_q, "Bạn nghĩ sao về thông tin này?")
+
+    def test_dashboard_audio_controls_and_runtime_override(self) -> None:
+        base_cfg = load_config()
+        edge_nm = realtime_app._apply_runtime_audio_options(base_cfg, voice_preset="edge_namminh", tiktok_disable_music=False)
+        self.assertEqual(edge_nm["tts_provider"]["preferred"], "edge")
+        self.assertEqual(edge_nm["voice"]["huong_b"], "vi-VN-NamMinhNeural")
+        self.assertEqual(edge_nm["voice"]["gold"], "vi-VN-NamMinhNeural")
+        self.assertFalse(edge_nm["video"]["tiktok_disable_music"])
+
+        # Explicit preferred='edge' overrides TTS_PREFERRED env var
+        with patch.dict("os.environ", {"TTS_PREFERRED": "viettel"}):
+            keys = video_builder._resolve_runtime_keys(edge_nm)
+            self.assertEqual(keys["preferred_tts"], "edge")
+
+        vt_cfg = realtime_app._apply_runtime_audio_options(base_cfg, voice_preset="viettel", tiktok_disable_music=True)
+        self.assertEqual(vt_cfg["tts_provider"]["preferred"], "viettel")
+        self.assertTrue(vt_cfg["video"]["tiktok_disable_music"])
+
+        fpt_cfg = realtime_app._apply_runtime_audio_options(base_cfg, voice_preset="fpt", tiktok_disable_music=True)
+        self.assertEqual(fpt_cfg["tts_provider"]["preferred"], "fpt")
+
+        # Verify /api/build-gold forwards runtime config to build_gold_video_package
+        received_cfgs: list[dict] = []
+
+        def _fake_gold_build(cfg=None, gold_data=None):
+            received_cfgs.append(cfg)
+            return {"out_dir": "D:\\out\\gold", "video_path": "D:\\out\\gold\\video_tiktok.mp4"}
+
+        client = TestClient(realtime_app.app)
+        with patch.object(realtime_app, "build_gold_video_package", side_effect=_fake_gold_build):
+            resp = client.post("/api/build-gold", json={"voice_preset": "edge_namminh", "tiktok_disable_music": True})
+            self.assertEqual(resp.status_code, 200)
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not received_cfgs:
+                time.sleep(0.05)
+
+        self.assertEqual(len(received_cfgs), 1)
+        self.assertEqual(received_cfgs[0]["tts_provider"]["preferred"], "edge")
+        self.assertEqual(received_cfgs[0]["voice"]["gold"], "vi-VN-NamMinhNeural")
+        self.assertTrue(received_cfgs[0]["video"]["tiktok_disable_music"])
+
+        dash_html = realtime_app.dashboard_home().body.decode("utf-8")
+        for marker in (
+            'id="voicePreset"',
+            "Edge HoaiMy",
+            "Edge NamMinh",
+            "Viettel AI",
+            "FPT.AI",
+            'id="tiktokDisableMusic"',
+            "Xuất TikTok không nhạc nền",
+        ):
+            self.assertIn(marker, dash_html)
+
+
+    def test_article_body_locked_images_captions_and_og_fallback(self) -> None:
+        html_three_body = """<!doctype html><html><head>
+        <meta property="og:title" content="Tin mẫu kiểm tra ảnh">
+        <meta property="og:image" content="https://cdn.example.com/og-cover.jpg">
+        </head><body>
+        <h1>Tin mẫu kiểm tra ảnh</h1>
+        <div class="sidebar-2"><img src="https://cdn.example.com/sidebar.jpg" alt="Sidebar"></div>
+        <div class="box-tin-lien-quan"><img src="https://cdn.example.com/related.jpg" alt="Related"></div>
+        <div class="ads"><img src="https://cdn.example.com/ad.jpg" alt="Ads"></div>
+        <article class="item-news"><img src="https://cdn.example.com/list-item.jpg" alt="Item"></article>
+        <div class="sidebar-1">
+          <article class="fck_detail">
+            <div class="inner-wrap">
+              <p class="description">Đây là đoạn sapo bài viết tiếng Việt đầy đủ thông tin quan trọng.</p>
+            </div>
+            <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Pixel">
+            <figure>
+              <picture>
+                <source data-srcset="https://i1-vnexpress.vnecdn.net/2026/12/a.jpg?w=680&amp;q=80&amp;s=sig1 680w, https://i1-vnexpress.vnecdn.net/2026/12/a.jpg?w=1020&amp;q=90&amp;s=sig2 1020w">
+                <img src="https://i1-vnexpress.vnecdn.net/2026/12/a.jpg?w=680&amp;s=sig1" alt="Alt fallback A">
+              </picture>
+              <figcaption><p class="Image">Chú thích hình ảnh một về sân bay Long Thành.</p></figcaption>
+            </figure>
+            <div><figure>
+              <img src="https://dantricdn.com/thumb_w/680/photo-b.jpg" alt="Nhân vật B phát biểu">
+            </figure></div>
+            <figure>
+              <img data-lazy-src="https://cdn.example.com/photo-c.jpg" alt="Alt C">
+              <figcaption>Toàn cảnh nhà ga T3 Tân Sơn Nhất sáng nay.</figcaption>
+            </figure>
+            <p>Đoạn thân bài đầy đủ thông tin để kiểm tra không bị lẫn chú thích ảnh vào paragraphs.</p>
+          </article>
+        </div>
+        </body></html>"""
+
+        class _FakeResp:
+            status_code = 200
+            apparent_encoding = "utf-8"
+            encoding = "utf-8"
+            text = html_three_body
+
+            def raise_for_status(self) -> None:
+                return None
+
+        with patch.object(collector.requests, "get", return_value=_FakeResp()):
+            det = collector.fetch_article_details("https://vnexpress.net/test-anh-123.html", timeout=10)
+
+        self.assertEqual(len(det["images"]), 3)
+        self.assertIn("w=1020", det["images"][0])
+        self.assertNotIn("https://cdn.example.com/sidebar.jpg", det["images"])
+        self.assertNotIn("https://cdn.example.com/related.jpg", det["images"])
+        self.assertNotIn("https://cdn.example.com/ad.jpg", det["images"])
+        self.assertNotIn("https://cdn.example.com/list-item.jpg", det["images"])
+        self.assertNotIn("https://cdn.example.com/og-cover.jpg", det["images"])
+        self.assertFalse(any(u.startswith("data:image/") for u in det["images"]))
+        self.assertEqual(det["image_meta"][0]["caption"], "Chú thích hình ảnh một về sân bay Long Thành.")
+        self.assertEqual(det["image_meta"][1]["caption"], "Nhân vật B phát biểu")
+        self.assertEqual(det["image_meta"][2]["caption"], "Toàn cảnh nhà ga T3 Tân Sơn Nhất sáng nay.")
+        joined_paras = " ".join(det["paragraphs"])
+        self.assertNotIn("Chú thích hình ảnh một", joined_paras)
+        self.assertNotIn("Toàn cảnh nhà ga T3", joined_paras)
+
+        # < 2 body images -> auto-expand to >= 400px non-sidebar page images, then og:image at the END
+        html_one_body = """<html><head>
+        <meta property="og:image" content="https://cdn.example.com/og-last.jpg">
+        </head><body>
+        <h1>Tiêu đề bài báo</h1>
+        <div class="sidebar-2"><img src="https://cdn.example.com/side-blocked.jpg" width="800"></div>
+        <div><img src="https://cdn.example.com/tiny-thumb.jpg" width="250"></div>
+        <div><img src="https://cdn.example.com/extra-valid.jpg" width="720" alt="Ảnh mở rộng"></div>
+        <div class="detail-content">
+          <img src="https://cdn.example.com/body-only.jpg" alt="Ảnh trong thân bài">
+          <p>Nội dung tiếng Việt đủ dài để kiểm tra fallback ảnh đại diện ở cuối danh sách.</p>
+        </div>
+        </body></html>"""
+
+        class _FakeRespOne(_FakeResp):
+            text = html_one_body
+
+        with patch.object(collector.requests, "get", return_value=_FakeRespOne()):
+            det_one = collector.fetch_article_details("https://dantri.com.vn/test-1.htm", timeout=10)
+
+        self.assertEqual(
+            det_one["images"],
+            [
+                "https://cdn.example.com/body-only.jpg",
+                "https://cdn.example.com/extra-valid.jpg",
+                "https://cdn.example.com/og-last.jpg",
+            ],
+        )
+
+        # No article body container -> fallback to page images (still blocking sidebar/ads)
+        html_no_body = """<html><body>
+        <div class="sidebar"><img src="https://cdn.example.com/side.jpg"></div>
+        <div class="ads-top"><img src="https://cdn.example.com/banner-ad.jpg"></div>
+        <div><img src="https://cdn.example.com/page-img.jpg" alt="Ảnh fallback trang"></div>
+        <p>Nội dung tiếng Việt thông thường khi trang không có container thân bài.</p>
+        </body></html>"""
+
+        class _FakeRespNoBody(_FakeResp):
+            text = html_no_body
+
+        with patch.object(collector.requests, "get", return_value=_FakeRespNoBody()):
+            det_nb = collector.fetch_article_details("https://example.com/no-body", timeout=10)
+
+        self.assertEqual(det_nb["images"], ["https://cdn.example.com/page-img.jpg"])
+
+    def test_upgrade_cdn_url_and_download_fallback(self) -> None:
+        # Signed vnecdn.net URLs MUST remain untouched (prevent HTTP 401)
+        signed_vne = "https://i1-vnexpress.vnecdn.net/2026/a.jpg?w=680&q=85&dpr=1&s=abcXYZ"
+        self.assertEqual(collector._upgrade_cdn_image_url(signed_vne), signed_vne)
+        signed_q = "https://i1-vnexpress.vnecdn.net/2026/b.jpg?s=onlysig&w=680"
+        self.assertEqual(collector._upgrade_cdn_image_url(signed_q), signed_q)
+
+        # Unsigned CDNs strip /thumb_w/ and /resize_w/
+        self.assertEqual(
+            collector._upgrade_cdn_image_url("https://icdn.dantricdn.com/thumb_w/680/abc/photo.jpg"),
+            "https://icdn.dantricdn.com/abc/photo.jpg",
+        )
+        self.assertEqual(
+            collector._upgrade_cdn_image_url("https://kenh14cdn.com/resize_w/640/abc/photo.jpg"),
+            "https://kenh14cdn.com/abc/photo.jpg",
+        )
+        self.assertEqual(
+            collector._upgrade_cdn_image_url("https://cafefcdn.com/thumb_w/680/abc/photo.jpg"),
+            "https://cafefcdn.com/abc/photo.jpg",
+        )
+
+        # Download falls back to original URL when upgraded unsigned CDN URL returns 404
+        orig_url = "https://icdn.dantricdn.com/thumb_w/680/2026/test.jpg"
+        called_urls: list[str] = []
+        fake_bytes = b"\xff\xd8\xff" + b"x" * 5000
+
+        class _Resp:
+            def __init__(self, status_code: int, url: str, content: bytes = b"") -> None:
+                self.status_code = status_code
+                self.url = url
+                self.content = content
+                self.headers = {"content-type": "image/jpeg"}
+
+            def raise_for_status(self) -> None:
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+        def _fake_get(url: str, headers=None, timeout=10):
+            called_urls.append(url)
+            if "/thumb_w/680/" not in url:
+                return _Resp(404, url, b"")
+            return _Resp(200, url, fake_bytes)
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(video_builder.requests, "get", side_effect=_fake_get),
+            patch.object(video_builder, "get_image_dimensions", return_value=(900, 600)),
+            patch.object(video_builder, "_is_text_table_image", return_value=False),
+        ):
+            res = video_builder._download_validated_url(
+                url=orig_url,
+                target_stem=Path(td) / "img_0",
+                seen_hashes=set(),
+                min_width=600,
+                min_height=300,
+                max_portrait_aspect=1.65,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(len(called_urls), 2)
+        self.assertEqual(called_urls[0], "https://icdn.dantricdn.com/2026/test.jpg")
+        self.assertEqual(called_urls[1], orig_url)
+
+    def test_prepare_valid_images_adaptive_width_resolution_and_caption_order(self) -> None:
+        meta_dims = {
+            "https://cdn.example.com/a.jpg": (800, 600),
+            "https://cdn.example.com/b.jpg": (1200, 800),
+            "https://cdn.example.com/c.jpg": (1000, 700),
+            "https://cdn.example.com/d.jpg": (650, 450),
+        }
+
+        def _fake_dl(url, target_stem, seen_hashes, min_width, min_height, max_portrait_aspect, timeout=10):
+            w, h = meta_dims[url]
+            if w < min_width:
+                return None
+            p = target_stem.with_suffix(".jpg")
+            p.write_bytes(url.encode("utf-8"))
+            seen_hashes.add(url)
+            return p, w, h
+
+        with tempfile.TemporaryDirectory() as td, patch.object(video_builder, "_download_validated_url", side_effect=_fake_dl):
+            # Case 1: >= 3 images at >= 750px -> drops 650px image; orders by caption match to script sentences
+            imgs = video_builder.prepare_valid_images(
+                image_urls=list(meta_dims.keys()),
+                job_temp_dir=Path(td),
+                min_width=750,
+                max_images=6,
+                max_portrait_aspect=1.65,
+                image_meta=[
+                    {"url": "https://cdn.example.com/a.jpg", "caption": "Đoàn tàu metro Bến Thành chạy thử"},
+                    {"url": "https://cdn.example.com/b.jpg", "caption": "Khung cảnh khác không liên quan"},
+                    {"url": "https://cdn.example.com/c.jpg", "caption": "Hành khách ga Suối Tiên đông đúc"},
+                    {"url": "https://cdn.example.com/d.jpg", "caption": "Ảnh nhỏ 650px"},
+                ],
+                script_text="Sáng nay tàu metro Bến Thành vận hành thử nghiệm. Sau đó hành khách ga Suối Tiên trải nghiệm thực tế.",
+                fallback_min_width=600,
+            )
+            self.assertEqual([w for _, w, _ in imgs], [800, 1000, 1200])
+
+            # Case 2: < 3 images at >= 750px -> lowers threshold to 600px
+            fb_dir = Path(td) / "fb"
+            fb_dir.mkdir(exist_ok=True)
+            two_urls = ["https://cdn.example.com/b.jpg", "https://cdn.example.com/d.jpg"]
+            imgs_fb = video_builder.prepare_valid_images(
+                image_urls=two_urls,
+                job_temp_dir=fb_dir,
+                min_width=750,
+                max_images=6,
+                max_portrait_aspect=1.65,
+                fallback_min_width=600,
+            )
+            self.assertEqual([w for _, w, _ in imgs_fb], [1200, 650])
+
+            # Case 3: high-res pruning keeps largest width*height when exceeding max_images
+            prune_dir = Path(td) / "prune"
+            prune_dir.mkdir(exist_ok=True)
+            imgs_pruned = video_builder.prepare_valid_images(
+                image_urls=["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg", "https://cdn.example.com/c.jpg"],
+                job_temp_dir=prune_dir,
+                min_width=750,
+                max_images=2,
+                max_portrait_aspect=1.65,
+            )
+            self.assertEqual([w for _, w, _ in imgs_pruned], [1200, 1000])
+
+    def test_render_video_sharpness_anti_head_chop_and_overlay(self) -> None:
+        captured_cmds: list[list[str]] = []
+
+        def _fake_run(cmd, cwd=None, capture_output=True, text=True, encoding="utf-8", errors="replace"):
+            captured_cmds.append(list(cmd))
+
+            class _Proc:
+                returncode = 0
+                stderr = ""
+
+            return _Proc()
+
+        with tempfile.TemporaryDirectory(dir=video_builder.TEMP_DIR) as td:
+            tmp_p = Path(td)
+            voice_p = tmp_p / "voice.wav"
+            ass_p = tmp_p / "sub.ass"
+            img_land = tmp_p / "land.jpg"
+            img_port = tmp_p / "port.jpg"
+            voice_p.write_bytes(b"RIFF")
+            ass_p.write_text("[Script Info]\n", encoding="utf-8")
+            img_land.write_bytes(b"img")
+            img_port.write_bytes(b"img")
+
+            with (
+                patch.object(video_builder, "_find_background_clips", return_value=[]),
+                patch.object(video_builder, "_find_music_tracks", return_value=[]),
+                patch.object(video_builder, "detect_video_encoder", return_value=("libx264", ["-c:v", "libx264"])),
+                patch.object(video_builder.subprocess, "run", side_effect=_fake_run),
+            ):
+                video_builder.render_video(
+                    voice_path=voice_p,
+                    ass_path=ass_p,
+                    output_mp4=tmp_p / "video_fb.mp4",
+                    track="huong_b",
+                    valid_images=[(img_land, 1200, 800), (img_port, 800, 1100)],
+                    cfg=self.cfg,
+                    voice_dur=10.0,
+                )
+
+        self.assertEqual(len(captured_cmds), 1)
+        cmd = captured_cmds[0]
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("crop=iw*0.96:ih*0.96:iw*0.02:ih*0.02", fc)
+        self.assertIn("unsharp=5:5:0.45:3:3:0.0", fc)
+        self.assertIn("overlay=(W-w)/2:(H-h)/2-35:shortest=1", fc)
+        # Portrait segment (index 1, 800x1100 -> ratio 1.375 >= 0.85) must pin pan_y to 0.25
+        self.assertIn(";[fg_raw1]crop=", fc)
+        seg1 = fc.split(";[fg_raw1]crop=")[1].split("[vseg1]")[0]
+        self.assertIn("y='(ih-ih/zoom)*0.25'", seg1)
+        # Landscape segment (index 0, 1200x800 -> ratio 0.667 < 0.85) keeps centered pan_y
+        seg0 = fc.split(";[fg_raw0]crop=")[1].split("[vseg0]")[0]
+        self.assertNotIn("y='(ih-ih/zoom)*0.25'", seg0)
+
+        # Single valid image still renders Ken Burns loop even when background clips exist
+        captured_cmds.clear()
+        with tempfile.TemporaryDirectory(dir=video_builder.TEMP_DIR) as td:
+            tmp_p = Path(td)
+            voice_p = tmp_p / "voice.wav"
+            ass_p = tmp_p / "sub.ass"
+            img_one = tmp_p / "single.jpg"
+            bg_mp4 = tmp_p / "bg.mp4"
+            voice_p.write_bytes(b"RIFF")
+            ass_p.write_text("[Script Info]\n", encoding="utf-8")
+            img_one.write_bytes(b"img")
+            bg_mp4.write_bytes(b"bg")
+            with (
+                patch.object(video_builder, "_find_background_clips", return_value=[bg_mp4]),
+                patch.object(video_builder, "_find_music_tracks", return_value=[]),
+                patch.object(video_builder, "detect_video_encoder", return_value=("libx264", ["-c:v", "libx264"])),
+                patch.object(video_builder.subprocess, "run", side_effect=_fake_run),
+            ):
+                video_builder.render_video(
+                    voice_path=voice_p,
+                    ass_path=ass_p,
+                    output_mp4=tmp_p / "video_single.mp4",
+                    track="huong_b",
+                    valid_images=[(img_one, 680, 450)],
+                    cfg=self.cfg,
+                    voice_dur=10.0,
+                )
+        self.assertEqual(len(captured_cmds), 1)
+        fc_single = captured_cmds[0][captured_cmds[0].index("-filter_complex") + 1]
+        self.assertIn("zoompan=", fc_single)
+        self.assertIn("concat=n=2:v=1:a=0[vbase]", fc_single)
+
 
 if __name__ == "__main__":
     unittest.main()

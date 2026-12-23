@@ -1038,6 +1038,8 @@ def _render_gold_mp4(
     width = int(video_cfg.get("width", 1080))
     height = int(video_cfg.get("height", 1920))
     fps = int(video_cfg.get("fps", 30))
+    enable_music = bool(video_cfg.get("enable_music", True))
+    tiktok_disable_music = bool(video_cfg.get("tiktok_disable_music", True))
     music_vol = float(video_cfg.get("music_volume", 0.11))
 
     total_dur = voice_dur + 0.4
@@ -1079,14 +1081,16 @@ def _render_gold_mp4(
     voice_idx = len(slide_paths)
     input_args.extend(["-i", _rel_posix(voice_path)])
     music_tracks = _find_music_tracks()
-    if music_tracks:
+    is_tiktok_output = output_mp4.name.lower() == "video_tiktok.mp4" or "tiktok" in output_mp4.stem.lower()
+    use_music = bool(music_tracks) and enable_music and music_vol > 0 and not (is_tiktok_output and tiktok_disable_music)
+    if use_music:
         music_idx = voice_idx + 1
         input_args.extend(["-stream_loop", "-1", "-i", _rel_posix(random.choice(music_tracks))])
         fade_start = max(0.0, total_dur - 1.0)
         filter_parts.append(
             f"[{voice_idx}:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad=pad_dur=0.4[va];"
             f"[{music_idx}:a]volume={music_vol:.2f},afade=t=out:st={fade_start:.2f}:d=1.0[ma];"
-            f"[va][ma]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+            f"[va][ma]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
         )
     else:
         filter_parts.append(f"[{voice_idx}:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad=pad_dur=0.4[aout]")

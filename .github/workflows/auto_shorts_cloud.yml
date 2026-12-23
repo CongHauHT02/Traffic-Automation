@@ -1,0 +1,119 @@
+name: Auto Shorts Cloud Runner (TikTok + FB Reels)
+
+on:
+  schedule:
+    # 07:15, 11:15, 17:15, 20:15 giờ Việt Nam (UTC+7)
+    - cron: "15 0,4,10,13 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Chế độ chạy (auto | rank | url | top | rescan | search)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - rank
+          - url
+          - top
+          - rescan
+          - search
+      rank_index:
+        description: "Số thứ tự bài trong kho tin (dùng khi mode=rank)"
+        required: false
+        default: ""
+        type: string
+      target_url:
+        description: "Link bài báo cụ thể (dùng khi mode=url)"
+        required: false
+        default: ""
+        type: string
+      keyword:
+        description: "Từ khóa tìm kiếm (dùng khi mode=search)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-shorts-runner
+  cancel-in-progress: false
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Playwright Chromium
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run Auto Shorts Cloud Pipeline
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TIKTOK_STORAGE_STATE_B64: ${{ secrets.TIKTOK_STORAGE_STATE_B64 }}
+          VIETTEL_TTS_TOKEN: ${{ secrets.VIETTEL_TTS_TOKEN }}
+          FPT_API_KEY: ${{ secrets.FPT_API_KEY }}
+          TTS_PREFERRED: "edge"
+          RUN_MODE: ${{ github.event.inputs.mode || 'auto' }}
+          RUN_RANK: ${{ github.event.inputs.rank_index || '' }}
+          RUN_URL: ${{ github.event.inputs.target_url || '' }}
+          RUN_KEYWORD: ${{ github.event.inputs.keyword || '' }}
+        run: |
+          if [ "$RUN_MODE" = "rank" ] && [ -n "$RUN_RANK" ]; then
+            python cloud_runner.py --mode rank --rank "$RUN_RANK"
+          elif [ "$RUN_MODE" = "url" ] && [ -n "$RUN_URL" ]; then
+            python cloud_runner.py --mode url --url "$RUN_URL"
+          elif [ "$RUN_MODE" = "top" ]; then
+            python cloud_runner.py --mode top
+          elif [ "$RUN_MODE" = "rescan" ]; then
+            python cloud_runner.py --mode rescan
+          elif [ "$RUN_MODE" = "search" ] && [ -n "$RUN_KEYWORD" ]; then
+            python cloud_runner.py --mode search --keyword "$RUN_KEYWORD"
+          else
+            python cloud_runner.py --mode auto
+          fi
+
+      - name: Persist history.db & latest_top5.json back to repo
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f data/history.db data/latest_top5.json data/skipped_recent.json || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update history.db & latest_top5 [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi

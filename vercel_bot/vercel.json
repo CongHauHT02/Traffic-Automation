@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "api/telegram_webhook.py": {
+      "maxDuration": 15
+    }
+  }
+}

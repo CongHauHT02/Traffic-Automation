@@ -66,7 +66,57 @@ _SKIP_CLASS_TOKENS = (
     "more-news",
     "box-tin",
     "recommend",
+    "pin-comment",
+    "list-news",
+    "item-news",
+    "article-related",
+    "box-tin-lien-quan",
+    "zone-related",
+    "sponsor",
 )
+_SKIP_ADS_CLASS_RE = re.compile(r"(?:^|[\s_-])ads(?:$|[\s_-])", re.IGNORECASE)
+_SKIP_SIDEBAR_RE = re.compile(
+    r"(?:^|\s)(?:sidebar(?!-1(?:\s|$))[^\s]*|[^\s]*-sidebar)(?:\s|$)",
+    re.IGNORECASE,
+)
+_ARTICLE_BODY_CLASS_TOKENS = (
+    "fck_detail",
+    "singular-content",
+    "detail-content",
+    "detail__content",
+    "knc-content",
+    "content-detail",
+    "maincontent",
+    "cms-body",
+)
+_VOID_TAGS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+
+
+def _has_skip_class(class_l: str) -> bool:
+    if not class_l:
+        return False
+    return (
+        any(tok in class_l for tok in _SKIP_CLASS_TOKENS)
+        or bool(_SKIP_ADS_CLASS_RE.search(class_l))
+        or bool(_SKIP_SIDEBAR_RE.search(class_l))
+    )
 _SAPO_P_H2_CLASS_RE = re.compile(
     r"(?:^|\s)(?:description|sapo|singular-sapo|content-detail-sapo|detail-sapo|article-sapo|article__sapo|cms-desc|sapo-detail|k14h-content-sapo|sapo_detail)(?:\s|$)",
     re.IGNORECASE,
@@ -84,6 +134,7 @@ logger = get_logger("collector")
 
 
 _BAD_IMG_URL_PARTS = (
+    "data:image/",
     ".svg",
     ".gif",
     "logo",
@@ -91,7 +142,6 @@ _BAD_IMG_URL_PARTS = (
     "avatar",
     "ava_",
     "banner",
-    "thumb_w/",
     "ggnews",
     "placeholder",
     "base64",
@@ -101,12 +151,69 @@ _BAD_IMG_URL_PARTS = (
     "static.thanhnien.com.vn/thanhnien.vn/image/",
 )
 _SMALL_ZOOM_RE = re.compile(r"/zoom/(\d+)_(\d+)/", re.IGNORECASE)
+_SMALL_THUMB_W_RE = re.compile(r"/(?:thumb_w|resize_w)/(\d+)/", re.IGNORECASE)
+_THUMB_STRIP_RE = re.compile(r"/(?:thumb_w|resize_w)/\d+/", re.IGNORECASE)
+_SIGNED_URL_RE = re.compile(r"[?&]s=", re.IGNORECASE)
+_QUERY_W_RE = re.compile(r"[?&]w=(\d+)", re.IGNORECASE)
+_UNSIGNED_THUMB_CDNS = ("dantricdn.com", "kenh14cdn.com", "cafefcdn.com")
+
+
+def _extract_url_width_hint(url: str) -> int | None:
+    if not url:
+        return None
+    for rx in (_SMALL_ZOOM_RE, _SMALL_THUMB_W_RE, _QUERY_W_RE):
+        m = rx.search(url)
+        if m:
+            try:
+                val = int(m.group(1))
+                if val > 0:
+                    return val
+            except ValueError:
+                continue
+    return None
 
 
 def _image_dedup_key(url: str) -> str:
-    """Normalize image URL path without query string so ?w=680 and ?w=1020 of the same photo deduplicate."""
+    """Normalize image URL path without query string or thumb_w/resize_w prefix so variants deduplicate."""
     parsed = urlparse((url or "").strip())
-    return f"{parsed.netloc.lower()}{parsed.path}"
+    norm_path = re.sub(r"/{2,}", "/", _THUMB_STRIP_RE.sub("/", parsed.path))
+    return f"{parsed.netloc.lower()}{norm_path}"
+
+
+def _upgrade_cdn_image_url(url: str, verify: bool = False, timeout: int = 5) -> str:
+    """Upgrade unsigned Vietnamese news CDN thumbnail URLs without touching signed URLs (avoiding HTTP 401)."""
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return raw
+    # Never mutate signed URLs (e.g. vnecdn.net with ?s= / &s=) or CDN returns HTTP 401
+    if _SIGNED_URL_RE.search(raw):
+        return raw
+
+    parsed = urlparse(raw)
+    host = parsed.netloc.lower()
+    if not any(host == d or host.endswith(f".{d}") for d in _UNSIGNED_THUMB_CDNS):
+        return raw
+
+    new_path = re.sub(r"/{2,}", "/", _THUMB_STRIP_RE.sub("/", parsed.path))
+    if new_path == parsed.path:
+        return raw
+
+    upgraded = urlunparse(
+        (parsed.scheme, parsed.netloc, new_path, parsed.params, parsed.query, parsed.fragment)
+    )
+    if verify and upgraded != raw:
+        try:
+            resp = requests.head(upgraded, headers=HEADERS, timeout=timeout, allow_redirects=True)
+            if resp.status_code == 405:
+                resp.close()
+                resp = requests.get(upgraded, headers=HEADERS, timeout=timeout, stream=True)
+            status = resp.status_code
+            resp.close()
+            if status != 200:
+                return raw
+        except Exception:
+            return raw
+    return upgraded
 
 
 def _is_candidate_article_img(url: str) -> bool:
@@ -115,9 +222,12 @@ def _is_candidate_article_img(url: str) -> bool:
     low = url.lower()
     if any(bad in low for bad in _BAD_IMG_URL_PARTS):
         return False
-    # Reject small CDN zoom thumbnails (e.g. /zoom/222_290/) while allowing high-res /zoom/1200_630/
+    # Reject small CDN zoom/thumb thumbnails while allowing upgradeable /thumb_w/680/ and /zoom/1200_630/
     m = _SMALL_ZOOM_RE.search(low)
     if m and int(m.group(1)) < 600:
+        return False
+    m_thumb = _SMALL_THUMB_W_RE.search(low)
+    if m_thumb and int(m_thumb.group(1)) < 300:
         return False
     return True
 
@@ -136,7 +246,7 @@ def _pick_largest_from_srcset(srcset_val: str) -> str:
         url = html.unescape(parts[0].strip())
         if not _is_candidate_article_img(url):
             continue
-        score = 1.0
+        score = float(_extract_url_width_hint(url) or 1)
         if len(parts) > 1:
             desc = parts[1].lower()
             m_w = re.match(r"(\d+)w", desc)
@@ -152,12 +262,21 @@ def _pick_largest_from_srcset(srcset_val: str) -> str:
 
 
 class _ArticleParser(HTMLParser):
-    """Lightweight HTML parser to extract Sapo, leading/full <p> paragraphs, og:image, and in-article images/srcset."""
+    """Lightweight HTML parser to extract Sapo, body paragraphs, og:image, and body-locked images with captions."""
 
     def __init__(self) -> None:
         super().__init__()
         self._skip_depth = 0
         self._skip_tag_stack: list[str] = []
+        self._body_depth: int = 0
+        self.found_article_body: bool = False
+        self._figcaption_depth = 0
+        self._figcaption_buf: list[str] = []
+        self._figure_depth = 0
+        self._figure_entries: list[dict[str, Any]] = []
+        self._figure_pending_caption: str = ""
+        self._picture_depth = 0
+        self._picture_entry: dict[str, Any] | None = None
         self._sapo_tag_stack: list[str] = []
         self._sapo_buf: list[str] = []
         self._in_p = False
@@ -170,23 +289,72 @@ class _ArticleParser(HTMLParser):
         self.og_title: str = ""
         self.h1_title: str = ""
         self.meta_desc: str = ""
+        self.body_image_meta: list[dict[str, Any]] = []
+        self.page_image_meta: list[dict[str, Any]] = []
         self.article_images: list[str] = []
+
+    @property
+    def in_article_body(self) -> bool:
+        return self._body_depth > 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
         class_l = attr_map.get("class", "").lower()
 
+        if self._skip_tag_stack:
+            if tag_l == self._skip_tag_stack[-1] and tag_l not in _VOID_TAGS:
+                self._skip_tag_stack.append(tag_l)
+            return
+
+        if self._figcaption_depth > 0:
+            if tag_l in ("script", "style"):
+                self._skip_depth += 1
+                self._skip_tag_stack.append(tag_l)
+                return
+            if self._body_depth > 0 and tag_l not in _VOID_TAGS:
+                self._body_depth += 1
+            if tag_l == "figcaption":
+                self._figcaption_depth += 1
+            elif tag_l == "br":
+                self._figcaption_buf.append(" ")
+            return
+
         if (
-            tag_l in ("script", "style", "nav", "footer", "header", "aside", "figcaption")
-            or any(tok in class_l for tok in _SKIP_CLASS_TOKENS)
+            tag_l in ("script", "style", "nav", "footer", "header", "aside")
+            or _has_skip_class(class_l)
             or (
                 tag_l == "p"
                 and any(tok in class_l for tok in ("image", "caption", "author", "credit"))
             )
         ):
-            self._skip_depth += 1
-            self._skip_tag_stack.append(tag_l)
+            if tag_l not in _VOID_TAGS:
+                self._skip_depth += 1
+                self._skip_tag_stack.append(tag_l)
+            return
+
+        if self._body_depth > 0:
+            if tag_l not in _VOID_TAGS:
+                self._body_depth += 1
+        elif tag_l == "article" or any(tok in class_l for tok in _ARTICLE_BODY_CLASS_TOKENS):
+            if tag_l not in _VOID_TAGS:
+                self.found_article_body = True
+                self._body_depth = 1
+
+        if tag_l == "figure":
+            self._figure_depth += 1
+            if self._figure_depth == 1:
+                self._figure_entries = []
+                self._figure_pending_caption = ""
+            return
+        if tag_l == "figcaption":
+            self._figcaption_depth = 1
+            self._figcaption_buf = []
+            return
+        if tag_l == "picture":
+            self._picture_depth += 1
+            if self._picture_depth == 1:
+                self._picture_entry = None
             return
 
         if tag_l == "meta":
@@ -203,10 +371,14 @@ class _ArticleParser(HTMLParser):
                 desc = _BRAND_SUFFIX_RE.sub("", clean_html(attr_map.get("content", ""))).strip()
                 if len(desc) > len(self.meta_desc) and has_vietnamese_text(desc, min_markers=2):
                     self.meta_desc = desc
-        elif tag_l == "h1" and self._skip_depth == 0 and not self.h1_title:
+        elif tag_l == "h1" and not self.h1_title:
             self._in_h1 = True
             self._h1_buf = []
-        elif tag_l in ("img", "source") and self._skip_depth == 0:
+        elif tag_l in ("img", "source"):
+            alt_txt = re.sub(r"\s+", " ", html.unescape(attr_map.get("alt", ""))).strip()
+            raw_w_attr = attr_map.get("width", "")
+            attr_w_hint = int(raw_w_attr) if raw_w_attr.isdigit() else None
+
             picked = ""
             for key in ("data-srcset", "srcset"):
                 if attr_map.get(key):
@@ -214,21 +386,42 @@ class _ArticleParser(HTMLParser):
                     if picked:
                         break
             if not picked:
-                for key in ("data-src", "data-original", "src"):
+                for key in ("data-src", "data-original", "data-lazy-src", "src"):
                     cand = html.unescape(attr_map.get(key, ""))
                     if _is_candidate_article_img(cand):
                         picked = cand
                         break
+
+            width_hint = attr_w_hint or (_extract_url_width_hint(picked) if picked else None)
+            if self._picture_depth > 0 and self._picture_entry is not None:
+                if alt_txt and not self._picture_entry["caption"]:
+                    self._picture_entry["caption"] = alt_txt
+                prev_w = self._picture_entry.get("width_hint") or 0
+                if picked and (width_hint or 0) > prev_w:
+                    self._picture_entry["url"] = picked
+                    self._picture_entry["width_hint"] = width_hint
+                return
             if picked:
+                entry: dict[str, Any] = {
+                    "url": picked,
+                    "caption": self._figure_pending_caption or alt_txt,
+                    "width_hint": width_hint,
+                }
+                self.page_image_meta.append(entry)
                 self.article_images.append(picked)
-        elif self._sapo_tag_stack and self._skip_depth == 0:
+                if self.in_article_body:
+                    self.body_image_meta.append(entry)
+                if self._figure_depth > 0:
+                    self._figure_entries.append(entry)
+                if self._picture_depth > 0 and self._picture_entry is None:
+                    self._picture_entry = entry
+        elif self._sapo_tag_stack:
             if tag_l == self._sapo_tag_stack[-1]:
                 self._sapo_tag_stack.append(tag_l)
             elif tag_l == "br":
                 self._sapo_buf.append(" ")
         elif (
             not self.sapo
-            and self._skip_depth == 0
             and (
                 (tag_l in ("p", "h2") and _SAPO_P_H2_CLASS_RE.search(class_l))
                 or (tag_l in ("div", "span") and _SAPO_BOX_CLASS_RE.search(class_l))
@@ -236,16 +429,48 @@ class _ArticleParser(HTMLParser):
         ):
             self._sapo_tag_stack = [tag_l]
             self._sapo_buf = []
-        elif tag_l == "p" and self._skip_depth == 0:
+        elif tag_l == "p":
             self._in_p = True
             self._buf = []
 
     def handle_endtag(self, tag: str) -> None:
         tag_l = tag.lower()
-        if self._skip_tag_stack and self._skip_tag_stack[-1] == tag_l:
-            self._skip_tag_stack.pop()
-            if self._skip_depth > 0:
-                self._skip_depth -= 1
+        if self._skip_tag_stack:
+            if self._skip_tag_stack[-1] == tag_l:
+                self._skip_tag_stack.pop()
+                if self._skip_depth > 0:
+                    self._skip_depth -= 1
+            return
+        if self._body_depth > 0 and tag_l not in _VOID_TAGS:
+            self._body_depth -= 1
+        if self._figcaption_depth > 0:
+            if tag_l == "figcaption":
+                self._figcaption_depth -= 1
+                if self._figcaption_depth == 0:
+                    cap = re.sub(r"\s+", " ", html.unescape("".join(self._figcaption_buf))).strip()
+                    self._figcaption_buf = []
+                    if cap:
+                        if self._figure_depth > 0:
+                            if self._figure_entries:
+                                for entry in self._figure_entries:
+                                    entry["caption"] = cap
+                            else:
+                                self._figure_pending_caption = cap
+                        elif self.in_article_body and self.body_image_meta:
+                            self.body_image_meta[-1]["caption"] = cap
+                        elif self.page_image_meta:
+                            self.page_image_meta[-1]["caption"] = cap
+            return
+        if tag_l == "figure" and self._figure_depth > 0:
+            self._figure_depth -= 1
+            if self._figure_depth == 0:
+                self._figure_entries = []
+                self._figure_pending_caption = ""
+            return
+        if tag_l == "picture" and self._picture_depth > 0:
+            self._picture_depth -= 1
+            if self._picture_depth == 0:
+                self._picture_entry = None
             return
         if self._sapo_tag_stack and self._sapo_tag_stack[-1] == tag_l:
             self._sapo_tag_stack.pop()
@@ -270,7 +495,10 @@ class _ArticleParser(HTMLParser):
             self._buf = []
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth != 0:
+        if self._skip_tag_stack:
+            return
+        if self._figcaption_depth > 0:
+            self._figcaption_buf.append(data)
             return
         if self._sapo_tag_stack:
             self._sapo_buf.append(data)
@@ -716,6 +944,7 @@ def fetch_article_details(
             "full_text": clean_fallback,
             "paragraphs": [clean_fallback] if clean_fallback else [],
             "images": [],
+            "image_meta": [],
         }
 
     try:
@@ -778,14 +1007,47 @@ def fetch_article_details(
                 good_paras.append(chosen_tail)
 
         imgs: list[str] = []
+        image_meta: list[dict[str, str]] = []
+        meta_by_key: dict[str, dict[str, str]] = {}
         seen_keys: set[str] = set()
-        for img_url in [*([parser.og_image] if parser.og_image else []), *parser.article_images]:
-            key = _image_dedup_key(img_url)
-            if key not in seen_keys:
+
+        def _append_meta(entries: list[dict[str, Any]], min_hint_width: int = 0) -> None:
+            for entry in entries:
+                img_url = (entry.get("url") or "").strip()
+                cap = (entry.get("caption") or "").strip()
+                if not img_url:
+                    continue
+                if min_hint_width > 0:
+                    w_hint = entry.get("width_hint") or _extract_url_width_hint(img_url)
+                    if w_hint is not None and w_hint < min_hint_width:
+                        continue
+                key = _image_dedup_key(img_url)
+                if key in seen_keys:
+                    if cap and not meta_by_key[key]["caption"]:
+                        meta_by_key[key]["caption"] = cap
+                    continue
+                if len(imgs) >= max_images:
+                    break
                 seen_keys.add(key)
+                rec = {"url": img_url, "caption": cap}
+                meta_by_key[key] = rec
                 imgs.append(img_url)
-            if len(imgs) >= max_images:
-                break
+                image_meta.append(rec)
+
+        if parser.found_article_body:
+            _append_meta(parser.body_image_meta)
+        # Auto-expand to filtered page images (>= 400px) when article body is absent or yielded < 2 images
+        if (not parser.found_article_body or len(imgs) < 2) and len(imgs) < max_images:
+            _append_meta(parser.page_image_meta, min_hint_width=400)
+
+        # Push og:image to the end as fallback only when body has fewer than 3 images
+        if len(imgs) < 3 and len(imgs) < max_images and parser.og_image:
+            og_key = _image_dedup_key(parser.og_image)
+            if og_key not in seen_keys:
+                seen_keys.add(og_key)
+                og_rec = {"url": parser.og_image, "caption": (parser.h1_title or parser.og_title or "").strip()}
+                imgs.append(parser.og_image)
+                image_meta.append(og_rec)
 
         excerpt = " ".join(good_paras).strip()
         chosen_excerpt = (
@@ -803,6 +1065,7 @@ def fetch_article_details(
             "full_text": full_text,
             "paragraphs": ordered_paras[:35],
             "images": imgs,
+            "image_meta": image_meta,
         }
     except Exception as exc:
         logger.warning(f"[!] Không lấy được thân bài '{url}' ({exc}), dùng summary RSS.")
@@ -814,6 +1077,7 @@ def fetch_article_details(
             "full_text": clean_fallback,
             "paragraphs": [clean_fallback] if clean_fallback else [],
             "images": [],
+            "image_meta": [],
         }
 
 
@@ -866,15 +1130,26 @@ def build_item_from_url(
     resolved_full_text = details.get("full_text") or resolved_excerpt
     resolved_summary = resolved_sapo or (summary or "").strip() or details["summary"] or resolved_excerpt[:240]
 
+    raw_meta = details.get("image_meta") or [{"url": u, "caption": ""} for u in details["images"]]
     candidate_imgs: list[str] = []
+    candidate_meta: list[dict[str, str]] = []
+    meta_by_key: dict[str, dict[str, str]] = {}
     seen_keys: set[str] = set()
-    for img_url in details["images"]:
+    for entry in raw_meta:
+        img_url = (entry.get("url") or "").strip()
+        cap = (entry.get("caption") or "").strip()
         if not _is_candidate_article_img(img_url):
             continue
         k = _image_dedup_key(img_url)
-        if k not in seen_keys:
-            seen_keys.add(k)
-            candidate_imgs.append(img_url)
+        if k in seen_keys:
+            if cap and not meta_by_key[k]["caption"]:
+                meta_by_key[k]["caption"] = cap
+            continue
+        seen_keys.add(k)
+        rec = {"url": img_url, "caption": cap}
+        meta_by_key[k] = rec
+        candidate_imgs.append(img_url)
+        candidate_meta.append(rec)
 
     domain = urlparse(clean_url).netloc.lower() or "manual_url"
     return {
@@ -890,6 +1165,7 @@ def build_item_from_url(
         "paragraphs": details.get("paragraphs") or [],
         "url": clean_url,
         "images": candidate_imgs,
+        "image_meta": candidate_meta,
         "published_str": datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M"),
         "trend_keyword": (trend_keyword or "").strip(),
         "monetization_goal": (monetization_goal or "").strip(),
@@ -898,7 +1174,7 @@ def build_item_from_url(
 
 
 def _enrich_one_item(item: dict, timeout: int = 10) -> dict:
-    """Fetch Sapo, full body excerpt, and deduplicate valid image URLs for one item."""
+    """Fetch Sapo, full body excerpt, and deduplicate valid image URLs/captions for one item."""
     details = fetch_article_details(
         item.get("url", ""),
         fallback_summary=item.get("summary", ""),
@@ -910,19 +1186,31 @@ def _enrich_one_item(item: dict, timeout: int = 10) -> dict:
         item["sapo"] = details["sapo"]
     if details.get("full_text"):
         item["full_text"] = details["full_text"]
-    article_imgs = details["images"]
+    detail_meta = details.get("image_meta") or [{"url": u, "caption": ""} for u in details.get("images", [])]
+    fallback_entries = [{"url": u, "caption": ""} for u in item.get("images", [])]
     merged: list[str] = []
+    merged_meta: list[dict[str, str]] = []
+    meta_by_key: dict[str, dict[str, str]] = {}
     seen_keys: set[str] = set()
-    for img_url in [*article_imgs, *item.get("images", [])]:
+    for entry in [*detail_meta, *fallback_entries]:
+        img_url = (entry.get("url") or "").strip()
+        cap = (entry.get("caption") or "").strip()
         if not _is_candidate_article_img(img_url):
             continue
         key = _image_dedup_key(img_url)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            merged.append(img_url)
+        if key in seen_keys:
+            if cap and not meta_by_key[key]["caption"]:
+                meta_by_key[key]["caption"] = cap
+            continue
         if len(merged) >= 10:
             break
+        seen_keys.add(key)
+        rec = {"url": img_url, "caption": cap}
+        meta_by_key[key] = rec
+        merged.append(img_url)
+        merged_meta.append(rec)
     item["images"] = merged
+    item["image_meta"] = merged_meta
     return item
 
 

@@ -5,8 +5,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Local optional API secrets (FPT.AI / Viettel AI / Pexels / Pixabay)
+# Local optional API secrets (FPT.AI / Viettel AI / Pexels / Pixabay / Telegram / TikTok session)
 config/tts_secrets.json
+config/tiktok_state.json
+temp/tiktok_state_b64.txt
 
 # Offline local TTS models (downloaded automatically on first use)
 models/
